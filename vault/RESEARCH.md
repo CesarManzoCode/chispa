@@ -37,6 +37,10 @@ Comprobado en un programa de prueba desechable (deno_core 0.413.0, release, comp
 - Snapshot base de 637176 bytes; `JsRuntime::new` desde snapshot 1.33 ms contra 6.36 ms sin snapshot (4.8×).
 - `libc::pthread_getcpuclockid` existe en libc 0.2.x para Linux.
 
+Leído en el código de v8 150.4.0 **[hecho, fuente]** (`src/isolate.rs`):
+
+- `OwnedIsolate` entra al isolate al crearlo y, al soltarlo, afirma que es el isolate actual del hilo ("must be dropped in the reverse order of creation") y sale de él; deno_core 0.413.0 no entra ni sale del isolate en cada poll. Para tener varios isolates por worker y destruirlos en cualquier orden, `Isolate` sale del suyo al crearlo, entra solo alrededor de cada poll de su trabajo (`Isolate::enter`/`exit` con `UnsafeRawIsolatePtr`) y vuelve a entrar justo antes de soltarse.
+
 ## 2. Otros crates fijados
 
 | Crate | Versión | sha256 |
@@ -54,6 +58,8 @@ Comprobado en un programa de prueba desechable (deno_core 0.413.0, release, comp
 | libc | 0.2.191 | `65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a` |
 | serde (derive) | 1.0.229 | `4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba` |
 | deno_error (la que fija deno_web con `=`) | 0.7.1 | `bfafd2219b29886a71aecbb3449e462deed1b2c474dc5b12f855f0e58c478931` |
+| http-body-util (cuerpos `Full` y `collect` para hyper) | 0.1.5 | `23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c` |
+| uuid (feature `v4`, ids de invocación) | 1.29.3 | `3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64` |
 
 Un mini sprint puede añadir un crate pequeño que no esté aquí (por ejemplo `uuid` o `base64`) si lo anota en esta tabla con versión y sha256 de crates.io.
 

@@ -4,11 +4,21 @@
 //!
 //! An isolate must be created inside a tokio runtime: creating a `JsRuntime`
 //! outside one aborts the process (vault/RESEARCH.md §1).
+//!
+//! A worker thread owns several isolates and creates and destroys them in
+//! any order, but rusty_v8 enters an isolate when it is created and asserts,
+//! when dropping it, that it is the current one. So an `Isolate` exits its
+//! V8 isolate right after creating it, enters it only around each poll of
+//! its own work, and enters it again just before being dropped.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::Context;
+use std::task::Poll;
 
 use deno_core::JsRuntime;
 use deno_core::ModuleSpecifier;
@@ -101,6 +111,36 @@ pub struct Isolate {
     runtime: JsRuntime,
     loader: Rc<FunctionLoader>,
     handler: Option<v8::Global<v8::Function>>,
+    raw: v8::UnsafeRawIsolatePtr,
+}
+
+/// Runs a future with the V8 isolate entered during each of its polls.
+struct Entered<F> {
+    raw: v8::UnsafeRawIsolatePtr,
+    inner: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for Entered<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `raw` points to the isolate owned by the `Isolate` that the
+        // inner future borrows, so it outlives this poll.
+        let raw = self.raw;
+        let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&raw) };
+        unsafe { isolate.enter() };
+        let result = self.inner.as_mut().poll(cx);
+        unsafe { isolate.exit() };
+        result
+    }
+}
+
+impl Drop for Isolate {
+    fn drop(&mut self) {
+        // `OwnedIsolate::drop` requires it to be the current isolate and
+        // exits it.
+        unsafe { self.runtime.v8_isolate().enter() };
+    }
 }
 
 impl Isolate {
@@ -127,17 +167,40 @@ impl Isolate {
         runtime
             .execute_script("ext:chispa/finalize.js", "globalThis.__chispaFinalize();")
             .expect("chispa bootstrap finalize");
+        let raw = unsafe { runtime.v8_isolate().as_raw_isolate_ptr() };
+        unsafe { runtime.v8_isolate().exit() };
         Isolate {
             runtime,
             loader,
             handler: None,
+            raw,
         }
+    }
+
+    /// Bytes of V8 heap in use right now.
+    pub fn used_heap_bytes(&mut self) -> usize {
+        let isolate = self.runtime.v8_isolate();
+        unsafe { isolate.enter() };
+        let used = isolate.get_heap_statistics().used_heap_size();
+        unsafe { isolate.exit() };
+        used
     }
 
     /// Binds the isolate to a function version: its directory, entrypoint
     /// and the environment visible to `Deno.env.get`. Loads and evaluates the
     /// entrypoint, which must call `Deno.serve` exactly once.
     pub async fn bind(
+        &mut self,
+        dir: &Path,
+        entrypoint: &str,
+        env: HashMap<String, String>,
+    ) -> Result<(), InvokeError> {
+        let raw = self.raw;
+        let inner = Box::pin(self.bind_entered(dir, entrypoint, env));
+        Entered { raw, inner }.await
+    }
+
+    async fn bind_entered(
         &mut self,
         dir: &Path,
         entrypoint: &str,
@@ -182,6 +245,15 @@ impl Isolate {
     /// Calls the handler registered by `Deno.serve` and returns its complete
     /// response.
     pub async fn invoke(&mut self, request: InvokeRequest) -> Result<InvokeResponse, InvokeError> {
+        let raw = self.raw;
+        let inner = Box::pin(self.invoke_entered(request));
+        Entered { raw, inner }.await
+    }
+
+    async fn invoke_entered(
+        &mut self,
+        request: InvokeRequest,
+    ) -> Result<InvokeResponse, InvokeError> {
         let function = |e: &dyn fmt::Display| InvokeError::Function(e.to_string());
         let handler = self
             .handler

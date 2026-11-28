@@ -1,0 +1,240 @@
+//! Version store on disk (vault/CONTRACT.md §7 and §14): every deploy is an
+//! immutable directory `versions/<n>/`, `current` holds the live number, and
+//! each function has an atomic pointer to its live version.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::RwLock;
+
+use arc_swap::ArcSwap;
+use serde::Deserialize;
+use tokio::sync::Semaphore;
+
+/// One immutable deployed version of a function.
+#[derive(Debug)]
+pub struct Version {
+    pub project: String,
+    pub function: String,
+    pub number: u64,
+    /// Canonical path of `versions/<n>/`.
+    pub dir: PathBuf,
+    pub entrypoint: String,
+    pub env: HashMap<String, String>,
+}
+
+/// `(project, function, version)`: the triple an isolate is bound to.
+pub type VersionKey = (String, String, u64);
+
+impl Version {
+    pub fn key(&self) -> VersionKey {
+        (self.project.clone(), self.function.clone(), self.number)
+    }
+}
+
+/// The fields of `function.json` used so far.
+#[derive(Deserialize)]
+struct Manifest {
+    entrypoint: String,
+    #[serde(default)]
+    env: HashMap<String, String>,
+}
+
+/// A deployed function: its live version and the permits that cap how many
+/// of its invocations run at once (`max_isolates_per_function`); the rest
+/// wait in FIFO order.
+pub struct Function {
+    pub current: ArcSwap<Version>,
+    pub permits: Arc<Semaphore>,
+}
+
+pub struct Store {
+    data: PathBuf,
+    max_isolates: usize,
+    functions: RwLock<HashMap<(String, String), Arc<Function>>>,
+    deploys: tokio::sync::Mutex<()>,
+}
+
+impl Store {
+    /// Opens the store under `data` and loads every function that has a
+    /// `current` version.
+    pub fn open(data: &Path, max_isolates: usize) -> io::Result<Store> {
+        let store = Store {
+            data: data.to_path_buf(),
+            max_isolates,
+            functions: RwLock::default(),
+            deploys: tokio::sync::Mutex::default(),
+        };
+        let projects = data.join("projects");
+        if !projects.is_dir() {
+            return Ok(store);
+        }
+        for project in std::fs::read_dir(&projects)? {
+            let project = project?.file_name().to_string_lossy().into_owned();
+            let functions = projects.join(&project).join("functions");
+            if !functions.is_dir() {
+                continue;
+            }
+            for function in std::fs::read_dir(&functions)? {
+                let function = function?.file_name().to_string_lossy().into_owned();
+                let dir = functions.join(&function);
+                let current = match std::fs::read_to_string(dir.join("current")) {
+                    Ok(text) => text,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let number = current
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|e| invalid(format!("{}/current: {e}", dir.display())))?;
+                let version = load_version(&project, &function, number, &dir)?;
+                store.install(version);
+            }
+        }
+        Ok(store)
+    }
+
+    /// The function deployed at `project/function`, if any.
+    pub fn get(&self, project: &str, function: &str) -> Option<Arc<Function>> {
+        let functions = self.functions.read().unwrap();
+        functions
+            .get(&(project.to_string(), function.to_string()))
+            .cloned()
+    }
+
+    /// Writes `files` as version `n+1` of `project/function`, makes it the
+    /// live version and returns `n+1`.
+    pub async fn deploy(
+        &self,
+        project: &str,
+        function: &str,
+        files: BTreeMap<String, String>,
+    ) -> Result<u64, String> {
+        check_name("project", project)?;
+        check_name("function", function)?;
+        for path in files.keys() {
+            check_path(path)?;
+        }
+        let manifest = files
+            .get("function.json")
+            .ok_or("function.json is missing")?;
+        let manifest: Manifest =
+            serde_json::from_str(manifest).map_err(|e| format!("function.json: {e}"))?;
+        check_path(&manifest.entrypoint).map_err(|e| format!("entrypoint: {e}"))?;
+        if !files.contains_key(&manifest.entrypoint) {
+            return Err(format!("entrypoint {:?} is missing", manifest.entrypoint));
+        }
+
+        let _deploy = self.deploys.lock().await;
+        let dir = self
+            .data
+            .join("projects")
+            .join(project)
+            .join("functions")
+            .join(function);
+        let number = write_version(&dir, &files).map_err(|e| format!("write version: {e}"))?;
+        let version = load_version(project, function, number, &dir)
+            .map_err(|e| format!("load version {number}: {e}"))?;
+        self.install(version);
+        Ok(number)
+    }
+
+    fn install(&self, version: Version) {
+        let key = (version.project.clone(), version.function.clone());
+        let mut functions = self.functions.write().unwrap();
+        match functions.get(&key) {
+            Some(function) => function.current.store(Arc::new(version)),
+            None => {
+                let function = Function {
+                    current: ArcSwap::from_pointee(version),
+                    permits: Arc::new(Semaphore::new(self.max_isolates)),
+                };
+                functions.insert(key, Arc::new(function));
+            }
+        }
+    }
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Writes the next version under `dir` (staged, then renamed into place),
+/// points `current` at it and returns its number.
+fn write_version(dir: &Path, files: &BTreeMap<String, String>) -> io::Result<u64> {
+    let versions = dir.join("versions");
+    std::fs::create_dir_all(&versions)?;
+    let mut last = 0;
+    for entry in std::fs::read_dir(&versions)? {
+        if let Ok(n) = entry?.file_name().to_string_lossy().parse::<u64>() {
+            last = last.max(n);
+        }
+    }
+    let number = last + 1;
+
+    let staging = versions.join(format!(".staging-{number}"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    for (path, content) in files {
+        let target = staging.join(path);
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        std::fs::write(target, content)?;
+    }
+    std::fs::rename(&staging, versions.join(number.to_string()))?;
+
+    let current = dir.join(".current.tmp");
+    std::fs::write(&current, format!("{number}\n"))?;
+    std::fs::rename(current, dir.join("current"))?;
+    Ok(number)
+}
+
+fn load_version(project: &str, function: &str, number: u64, dir: &Path) -> io::Result<Version> {
+    let version_dir = dir
+        .join("versions")
+        .join(number.to_string())
+        .canonicalize()?;
+    let manifest_path = version_dir.join("function.json");
+    let manifest: Manifest = serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)
+        .map_err(|e| invalid(format!("{}: {e}", manifest_path.display())))?;
+    Ok(Version {
+        project: project.to_string(),
+        function: function.to_string(),
+        number,
+        dir: version_dir,
+        entrypoint: manifest.entrypoint,
+        env: manifest.env,
+    })
+}
+
+/// Project and function names: 1 to 64 of `[A-Za-z0-9_-]`.
+fn check_name(kind: &str, name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("invalid {kind} name {name:?}"))
+    }
+}
+
+/// File paths of a deploy: relative, `/`-separated, without empty, `.` or
+/// `..` segments.
+fn check_path(path: &str) -> Result<(), String> {
+    let valid = !path.is_empty()
+        && !path.contains(['\\', '\0'])
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("invalid file path {path:?}"))
+    }
+}

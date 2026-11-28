@@ -1,0 +1,57 @@
+//! `chispa serve` configuration (vault/CONTRACT.md §14): a JSON file whose
+//! keys are all optional. Keys that later sprints implement are ignored for
+//! now.
+
+use std::path::Path;
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub listen: String,
+    pub admin_listen: String,
+    pub workers: usize,
+    pub max_isolates_per_function: usize,
+    pub snapshot: SnapshotConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SnapshotConfig {
+    pub enabled: bool,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            listen: "127.0.0.1:9700".into(),
+            admin_listen: "127.0.0.1:9701".into(),
+            workers: 4,
+            max_isolates_per_function: 8,
+            snapshot: SnapshotConfig::default(),
+        }
+    }
+}
+
+impl Default for SnapshotConfig {
+    fn default() -> SnapshotConfig {
+        SnapshotConfig { enabled: true }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config, String> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("config {}: {e}", path.display()))?;
+        let config: Config =
+            serde_json::from_str(&text).map_err(|e| format!("config {}: {e}", path.display()))?;
+        if config.workers == 0 || config.max_isolates_per_function == 0 {
+            return Err(format!(
+                "config {}: workers and max_isolates_per_function must be at least 1",
+                path.display()
+            ));
+        }
+        Ok(config)
+    }
+}
