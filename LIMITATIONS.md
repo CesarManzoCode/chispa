@@ -19,6 +19,10 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - `fetch`, `Request`, `Response` y `Headers` son una implementación propia de un subconjunto del estándar, no la de Deno.
 - No hay `Deno.connect`, Web Workers, `node:` modules ni importación de módulos remotos.
 - Con `snapshot.enabled=false` el runtime lee el JS de deno_web, deno_webidl y el bootstrap de chispa desde las rutas donde se compiló (registro de cargo y `crates/chispa/src/js/`): ese modo solo funciona en la máquina que compiló el binario.
+- `limits.memory_mb` menor que 32 se rechaza al desplegar: no se midió si un heap menor puede crear el isolate desde el snapshot sin abortar el proceso.
+- El corte no llega justo en el límite: con `cpu_ms: 200` la respuesta 546 llegó 0.206 s después de enviar la petición, y con `wall_ms: 1500` la 504 llegó a 1.503 s.
+- El router reparte por carga antes que por isolate tibio: bajo carga, una invocación puede arrancar un isolate nuevo aunque haya uno tibio libre en otro worker.
+- Elegir worker y desplegar toman cada uno un candado único para todo el proceso; no se midió cuánto cuesta bajo carga.
 
 ## Nivel microVM
 

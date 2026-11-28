@@ -12,13 +12,25 @@ Las funciones usan la API de Supabase Edge Functions (`Deno.serve`, `Deno.env.ge
 | Fase | Contenido | Estado |
 | --- | --- | --- |
 | K0 | Fundación: contrato, investigación con fuentes fijadas, plan | Hecha |
-| K1 | Núcleo del nivel isolate: enrutamiento, límites y terminación, aislamiento, secretos, snapshot y pool, despliegue en caliente | Pendiente |
+| K1 | Núcleo del nivel isolate: enrutamiento, límites y terminación, aislamiento, secretos, snapshot y pool, despliegue en caliente | Cerrada |
 | K2 | Plataforma: streaming, WebSockets, segundo plano, programadas, efímero, rutas, OpenTelemetry y alertas, Auth/Postgres/Storage/Realtime, ejemplos, CLI e inspector | Pendiente |
 | K3 | Nivel microVM Firecracker, conjunto completo sin red bajo tope de memoria | Pendiente |
 
 ## Resultados
 
-Todavía no hay resultados medidos del producto. Las verificaciones previas de la plataforma (V8, Firecracker, colector OpenTelemetry) están en [`vault/RESEARCH.md`](vault/RESEARCH.md).
+Medidos por el verificador de K1 el 2026-11-28 sobre el commit `ec524d5`, en esta máquina; las ocho pruebas de aceptación de K1 pasan.
+
+| Prueba | Resultado medido |
+| --- | --- |
+| Enrutamiento | Cada petición a `/<proyecto>/<función>` devuelve el estado y el cuerpo exactos esperados |
+| Límite de CPU (`cpu_ms: 200`) | El bucle infinito recibe 546 `cpu_time_exceeded` a los 0.206 s; la función sana responde 200 a 424 peticiones durante el corte y a 5 después, con el mismo PID |
+| Límite de heap (`memory_mb: 64`) | La reserva sin límite recibe 546 `memory_limit_exceeded`; la petición siguiente responde 200, con el mismo PID |
+| Reloj de pared (`wall_ms: 1500`) | Una espera de E/S de 0.611 s responde 200; la que se pasa recibe 504 `wall_clock_exceeded` a los 1.503 s |
+| Arranque en frío | Mediana de 20 arranques: 18.00 ms sin pool ni snapshot, 3.63 ms con ambos; 4.96 veces más rápido |
+| Despliegue en caliente | 8 clientes y 5 despliegues: 616 peticiones, 0 fallidas, respuestas de las versiones 1 a 6 |
+| Aislamiento y secretos | Ningún intento filtra datos de otro proyecto, antes ni después de reciclar isolates; ningún valor canario aparece en los artefactos ni en el snapshot |
+
+Las verificaciones previas de la plataforma (V8, Firecracker, colector OpenTelemetry) están en [`vault/RESEARCH.md`](vault/RESEARCH.md).
 
 ## Documentos
 
