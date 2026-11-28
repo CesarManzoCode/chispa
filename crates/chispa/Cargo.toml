@@ -1,0 +1,32 @@
+[package]
+name = "chispa"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Multi-tenant edge functions runtime on V8 isolates and Firecracker microVMs"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "chispa"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "=4.6.10", features = ["derive"] }
+deno_ast = { version = "=0.53.3", features = ["transpiling"] }
+deno_core = "=0.413.0"
+deno_error = "=0.7.1"
+deno_web = "=0.291.0"
+deno_webidl = "=0.260.0"
+libc = "=0.2.191"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tokio = { version = "=1.54.1", features = ["full"] }
+
+[build-dependencies]
+deno_core = "=0.413.0"
+deno_error = "=0.7.1"
+deno_web = "=0.291.0"
+deno_webidl = "=0.260.0"

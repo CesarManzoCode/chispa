@@ -1,0 +1,219 @@
+//! One V8 isolate (a deno_core `JsRuntime`): created from the base snapshot
+//! or from scratch, bound once to a function version, and invoked with a
+//! request to get the handler's response.
+//!
+//! An isolate must be created inside a tokio runtime: creating a `JsRuntime`
+//! outside one aborts the process (vault/RESEARCH.md §1).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::Path;
+use std::rc::Rc;
+
+use deno_core::JsRuntime;
+use deno_core::ModuleSpecifier;
+use deno_core::PollEventLoopOptions;
+use deno_core::RuntimeOptions;
+use deno_core::serde_v8;
+use deno_core::v8;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::extension;
+use crate::extension::FunctionEnv;
+use crate::extension::ServeState;
+use crate::loader::FunctionLoader;
+
+/// Base snapshot built by `build.rs`: deno_webidl, deno_web and the chispa
+/// bootstrap, never user code.
+pub static SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CHISPA_SNAPSHOT.bin"));
+
+// `RESIDUAL_LAZY_JS` and `RESIDUAL_LAZY_ESM`: lazy extension sources that the
+// snapshot did not consume.
+include!(concat!(env!("OUT_DIR"), "/residual_lazy.rs"));
+
+/// Request handed to the function.
+#[derive(Debug, Clone, Default)]
+pub struct InvokeRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Complete response returned by the function.
+#[derive(Debug, Clone)]
+pub struct InvokeResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Why an isolate could not boot or answer.
+#[derive(Debug)]
+pub enum InvokeError {
+    /// The module failed to load or evaluate, or did not call `Deno.serve`
+    /// exactly once.
+    Boot(String),
+    /// The handler threw, rejected or returned something that is not a
+    /// `Response`.
+    Function(String),
+}
+
+impl InvokeError {
+    /// `outcome` of the invocation (vault/CONTRACT.md §4).
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            InvokeError::Boot(_) => "boot_error",
+            InvokeError::Function(_) => "function_error",
+        }
+    }
+}
+
+impl fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvokeError::Boot(message) | InvokeError::Function(message) => {
+                write!(f, "{}: {message}", self.outcome())
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvokeError {}
+
+#[derive(Serialize)]
+struct RawRequest {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Option<serde_v8::ToJsBuffer>,
+}
+
+#[derive(Deserialize)]
+struct RawResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: serde_v8::JsBuffer,
+}
+
+pub struct Isolate {
+    runtime: JsRuntime,
+    loader: Rc<FunctionLoader>,
+    handler: Option<v8::Global<v8::Function>>,
+}
+
+impl Isolate {
+    /// Creates an unbound isolate, from the base snapshot or, without it, by
+    /// evaluating the extensions from scratch.
+    pub fn new(use_snapshot: bool) -> Isolate {
+        let loader = Rc::new(FunctionLoader::default());
+        let (startup_snapshot, residual_js, residual_esm): (_, &'static [_], &'static [_]) =
+            if use_snapshot {
+                (Some(SNAPSHOT), RESIDUAL_LAZY_JS, RESIDUAL_LAZY_ESM)
+            } else {
+                (None, &[], &[])
+            };
+        let mut runtime = JsRuntime::new(RuntimeOptions {
+            module_loader: Some(loader.clone()),
+            extensions: extension::extensions(),
+            startup_snapshot,
+            residual_lazy_js_sources: residual_js,
+            residual_lazy_esm_sources: residual_esm,
+            ..Default::default()
+        });
+        // Installs `Deno` and `EdgeRuntime` and removes the internals from
+        // the global scope (see src/js/bootstrap.js).
+        runtime
+            .execute_script("ext:chispa/finalize.js", "globalThis.__chispaFinalize();")
+            .expect("chispa bootstrap finalize");
+        Isolate {
+            runtime,
+            loader,
+            handler: None,
+        }
+    }
+
+    /// Binds the isolate to a function version: its directory, entrypoint
+    /// and the environment visible to `Deno.env.get`. Loads and evaluates the
+    /// entrypoint, which must call `Deno.serve` exactly once.
+    pub async fn bind(
+        &mut self,
+        dir: &Path,
+        entrypoint: &str,
+        env: HashMap<String, String>,
+    ) -> Result<(), InvokeError> {
+        let boot = |e: &dyn fmt::Display| InvokeError::Boot(e.to_string());
+        if self.handler.is_some() {
+            return Err(InvokeError::Boot("isolate is already bound".into()));
+        }
+        let root = dir
+            .canonicalize()
+            .map_err(|e| boot(&format!("function directory {}: {e}", dir.display())))?;
+        let main = ModuleSpecifier::from_file_path(root.join(entrypoint))
+            .map_err(|()| boot(&format!("invalid entrypoint {entrypoint:?}")))?;
+        self.loader.bind(root);
+        self.runtime.op_state().borrow_mut().put(FunctionEnv(env));
+
+        let id = self
+            .runtime
+            .load_main_es_module(&main)
+            .await
+            .map_err(|e| boot(&e))?;
+        let evaluation = self.runtime.mod_evaluate(id);
+        self.runtime
+            .with_event_loop_promise(Box::pin(evaluation), PollEventLoopOptions::default())
+            .await
+            .map_err(|e| boot(&e))?;
+
+        let op_state = self.runtime.op_state();
+        let mut op_state = op_state.borrow_mut();
+        let serve = op_state.borrow_mut::<ServeState>();
+        match serve.calls {
+            0 => Err(boot(&"the module did not call Deno.serve")),
+            1 => {
+                self.handler = serve.handler.take();
+                Ok(())
+            }
+            _ => Err(boot(&"Deno.serve was called more than once")),
+        }
+    }
+
+    /// Calls the handler registered by `Deno.serve` and returns its complete
+    /// response.
+    pub async fn invoke(&mut self, request: InvokeRequest) -> Result<InvokeResponse, InvokeError> {
+        let function = |e: &dyn fmt::Display| InvokeError::Function(e.to_string());
+        let handler = self
+            .handler
+            .clone()
+            .ok_or_else(|| InvokeError::Boot("isolate is not bound".into()))?;
+
+        let raw = RawRequest {
+            method: request.method,
+            url: request.url,
+            headers: request.headers,
+            body: (!request.body.is_empty()).then(|| request.body.into()),
+        };
+        let arg = {
+            deno_core::scope!(scope, self.runtime);
+            let value = serde_v8::to_v8(scope, raw).map_err(|e| function(&e))?;
+            v8::Global::new(scope, value)
+        };
+
+        let call = self.runtime.call_with_args(&handler, &[arg]);
+        let result = self
+            .runtime
+            .with_event_loop_promise(Box::pin(call), PollEventLoopOptions::default())
+            .await
+            .map_err(|e| function(&e))?;
+
+        deno_core::scope!(scope, self.runtime);
+        let value = v8::Local::new(scope, result);
+        let raw: RawResponse = serde_v8::from_v8(scope, value).map_err(|e| function(&e))?;
+        Ok(InvokeResponse {
+            status: raw.status,
+            headers: raw.headers,
+            body: raw.body.to_vec(),
+        })
+    }
+}

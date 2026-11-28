@@ -1,0 +1,654 @@
+// chispa bootstrap: runs once while the base snapshot is built.
+//
+// It loads the deno_web scripts, defines the web globals plus Headers,
+// Request and Response, and leaves `globalThis.__chispaFinalize`, which the
+// host calls on every new runtime: it installs `Deno` and `EdgeRuntime` and
+// removes `Deno.core` and `__bootstrap` from the global scope. That step
+// cannot happen here because deno_core reads `Deno.core` callbacks when a
+// runtime is created from the snapshot.
+//
+// Extension sources must be 7-bit ASCII.
+
+import { core } from "ext:core/mod.js";
+import { op_chispa_env_get, op_chispa_serve } from "ext:core/ops";
+
+const { URL, URLSearchParams } = core.loadExtScript("ext:deno_web/00_url.js");
+const { URLPattern } = core.loadExtScript("ext:deno_web/01_urlpattern.js");
+const { Console } = core.loadExtScript("ext:deno_web/01_console.js");
+const { DOMException } = core.loadExtScript(
+  "ext:deno_web/01_dom_exception.js",
+);
+const { CustomEvent, ErrorEvent, Event, EventTarget } = core.loadExtScript(
+  "ext:deno_web/02_event.js",
+);
+const { structuredClone } = core.loadExtScript(
+  "ext:deno_web/02_structured_clone.js",
+);
+const { clearInterval, clearTimeout, setInterval, setTimeout } = core
+  .loadExtScript("ext:deno_web/02_timers.js");
+const { AbortController, AbortSignal } = core.loadExtScript(
+  "ext:deno_web/03_abort_signal.js",
+);
+const { atob, btoa } = core.loadExtScript("ext:deno_web/05_base64.js");
+const {
+  ByteLengthQueuingStrategy,
+  CountQueuingStrategy,
+  isReadableStreamDisturbed,
+  isReadableStreamLocked,
+  ReadableByteStreamController,
+  ReadableStream,
+  ReadableStreamBYOBReader,
+  ReadableStreamBYOBRequest,
+  readableStreamCollectIntoUint8Array,
+  ReadableStreamDefaultController,
+  ReadableStreamDefaultReader,
+  TransformStream,
+  TransformStreamDefaultController,
+  WritableStream,
+  WritableStreamDefaultController,
+  WritableStreamDefaultWriter,
+} = core.loadExtScript("ext:deno_web/06_streams.js");
+const { TextDecoder, TextDecoderStream, TextEncoder, TextEncoderStream } = core
+  .loadExtScript("ext:deno_web/08_text_encoding.js");
+const { Blob, File } = core.loadExtScript("ext:deno_web/09_file.js");
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+// --- Headers ---------------------------------------------------------------
+
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HTTP_WHITESPACE_EDGES = /^[\t\n\r ]+|[\t\n\r ]+$/g;
+const INVALID_HEADER_VALUE = /[\0\r\n]|[^\x00-\xff]/;
+
+function headerName(name) {
+  name = String(name);
+  if (!HEADER_NAME.test(name)) {
+    throw new TypeError(`Invalid header name: "${name}"`);
+  }
+  return name.toLowerCase();
+}
+
+function headerValue(value) {
+  value = String(value).replace(HTTP_WHITESPACE_EDGES, "");
+  if (INVALID_HEADER_VALUE.test(value)) {
+    throw new TypeError(`Invalid header value: "${value}"`);
+  }
+  return value;
+}
+
+/** Raw `[name, value]` list of a Headers object, in insertion order. */
+let headerList;
+
+class Headers {
+  #list = [];
+
+  static {
+    headerList = (headers) => headers.#list;
+  }
+
+  constructor(init = undefined) {
+    if (init === undefined || init === null) {
+      return;
+    }
+    if (init instanceof Headers) {
+      this.#list = init.#list.map(([name, value]) => [name, value]);
+      return;
+    }
+    if (typeof init !== "object" && typeof init !== "function") {
+      throw new TypeError("Headers init must be an object or an iterable");
+    }
+    if (typeof init[Symbol.iterator] === "function") {
+      for (const pair of init) {
+        const entry = [...pair];
+        if (entry.length !== 2) {
+          throw new TypeError("Each header pair must have exactly 2 items");
+        }
+        this.append(entry[0], entry[1]);
+      }
+      return;
+    }
+    for (const name of Object.keys(init)) {
+      this.append(name, init[name]);
+    }
+  }
+
+  append(name, value) {
+    this.#list.push([headerName(name), headerValue(value)]);
+  }
+
+  delete(name) {
+    name = headerName(name);
+    this.#list = this.#list.filter((entry) => entry[0] !== name);
+  }
+
+  get(name) {
+    name = headerName(name);
+    const values = this.#list.filter((e) => e[0] === name).map((e) => e[1]);
+    return values.length === 0 ? null : values.join(", ");
+  }
+
+  getSetCookie() {
+    return this.#list.filter((e) => e[0] === "set-cookie").map((e) => e[1]);
+  }
+
+  has(name) {
+    name = headerName(name);
+    return this.#list.some((entry) => entry[0] === name);
+  }
+
+  set(name, value) {
+    name = headerName(name);
+    value = headerValue(value);
+    const index = this.#list.findIndex((entry) => entry[0] === name);
+    if (index === -1) {
+      this.#list.push([name, value]);
+      return;
+    }
+    this.#list[index] = [name, value];
+    this.#list = this.#list.filter((e, i) => i <= index || e[0] !== name);
+  }
+
+  // Sorted and combined, as the Fetch standard iterates headers.
+  *entries() {
+    const names = [...new Set(this.#list.map((entry) => entry[0]))].sort();
+    for (const name of names) {
+      if (name === "set-cookie") {
+        for (const value of this.getSetCookie()) {
+          yield [name, value];
+        }
+      } else {
+        yield [name, this.get(name)];
+      }
+    }
+  }
+
+  *keys() {
+    for (const [name] of this.entries()) {
+      yield name;
+    }
+  }
+
+  *values() {
+    for (const [, value] of this.entries()) {
+      yield value;
+    }
+  }
+
+  forEach(callback, thisArg = undefined) {
+    for (const [name, value] of this.entries()) {
+      callback.call(thisArg, value, name, this);
+    }
+  }
+
+  [Symbol.iterator]() {
+    return this.entries();
+  }
+
+  get [Symbol.toStringTag]() {
+    return "Headers";
+  }
+}
+
+// --- Bodies ----------------------------------------------------------------
+
+/**
+ * Body state of each Request and Response: `bytes` (a Uint8Array not yet
+ * exposed as a stream) or `stream`, or neither for a null body.
+ */
+const bodies = new WeakMap();
+
+function copyBytes(view) {
+  if (view instanceof ArrayBuffer) {
+    return new Uint8Array(view.slice(0));
+  }
+  return new Uint8Array(
+    view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength),
+  );
+}
+
+/** Returns `[state, contentType]` for a BodyInit. */
+function extractBody(init) {
+  if (init === undefined || init === null) {
+    return [{ bytes: null, stream: null, used: false }, null];
+  }
+  let bytes = null;
+  let stream = null;
+  let contentType = null;
+  if (init instanceof ReadableStream) {
+    if (isReadableStreamDisturbed(init) || isReadableStreamLocked(init)) {
+      throw new TypeError("ReadableStream body is locked or disturbed");
+    }
+    stream = init;
+  } else if (init instanceof ArrayBuffer || ArrayBuffer.isView(init)) {
+    bytes = copyBytes(init);
+  } else if (init instanceof Blob) {
+    stream = init.stream();
+    contentType = init.type || null;
+  } else if (init instanceof URLSearchParams) {
+    bytes = encoder.encode(init.toString());
+    contentType = "application/x-www-form-urlencoded;charset=UTF-8";
+  } else {
+    bytes = encoder.encode(String(init));
+    contentType = "text/plain;charset=UTF-8";
+  }
+  return [{ bytes, stream, used: false }, contentType];
+}
+
+function bodyStream(state) {
+  if (state.stream === null && state.bytes !== null) {
+    const bytes = state.bytes;
+    state.bytes = null;
+    state.stream = new ReadableStream({
+      start(controller) {
+        if (bytes.byteLength > 0) {
+          controller.enqueue(bytes);
+        }
+        controller.close();
+      },
+    });
+  }
+  return state.stream;
+}
+
+function bodyUsed(state) {
+  return state.used ||
+    (state.stream !== null && isReadableStreamDisturbed(state.stream));
+}
+
+async function consumeBody(owner) {
+  const state = bodies.get(owner);
+  if (state === undefined) {
+    throw new TypeError("Illegal invocation");
+  }
+  if (bodyUsed(state)) {
+    throw new TypeError("Body already consumed");
+  }
+  state.used = true;
+  if (state.bytes !== null) {
+    const bytes = state.bytes;
+    state.bytes = null;
+    return bytes;
+  }
+  if (state.stream === null) {
+    return new Uint8Array(0);
+  }
+  if (isReadableStreamLocked(state.stream)) {
+    throw new TypeError("Body stream is locked");
+  }
+  return await readableStreamCollectIntoUint8Array(state.stream);
+}
+
+function cloneBody(state) {
+  if (bodyUsed(state) || (state.stream && isReadableStreamLocked(state.stream))) {
+    throw new TypeError("Cannot clone a consumed body");
+  }
+  if (state.stream === null) {
+    return { bytes: state.bytes, stream: null, used: false };
+  }
+  const [first, second] = state.stream.tee();
+  state.stream = first;
+  return { bytes: null, stream: second, used: false };
+}
+
+function mixinBody(Class) {
+  const methods = {
+    get body() {
+      return bodyStream(bodies.get(this));
+    },
+    get bodyUsed() {
+      return bodyUsed(bodies.get(this));
+    },
+    async arrayBuffer() {
+      const bytes = await consumeBody(this);
+      return bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : bytes.slice().buffer;
+    },
+    async bytes() {
+      return await consumeBody(this);
+    },
+    async text() {
+      return decoder.decode(await consumeBody(this));
+    },
+    async json() {
+      return JSON.parse(decoder.decode(await consumeBody(this)));
+    },
+    async blob() {
+      const type = this.headers.get("content-type") ?? "";
+      return new Blob([await consumeBody(this)], { type });
+    },
+  };
+  Object.defineProperties(
+    Class.prototype,
+    Object.getOwnPropertyDescriptors(methods),
+  );
+}
+
+// --- Request ---------------------------------------------------------------
+
+const NORMALIZED_METHODS = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"];
+const METHOD_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function normalizeMethod(method) {
+  method = String(method);
+  if (!METHOD_TOKEN.test(method)) {
+    throw new TypeError(`Invalid method: "${method}"`);
+  }
+  const upper = method.toUpperCase();
+  if (upper === "CONNECT" || upper === "TRACE" || upper === "TRACK") {
+    throw new TypeError(`Forbidden method: "${method}"`);
+  }
+  return NORMALIZED_METHODS.includes(upper) ? upper : method;
+}
+
+class Request {
+  #method;
+  #url;
+  #headers;
+  #signal;
+
+  constructor(input, init = {}) {
+    init ??= {};
+    let source = null;
+    if (input instanceof Request) {
+      source = input;
+      this.#url = input.#url;
+    } else {
+      this.#url = new URL(String(input)).href;
+    }
+    this.#method = normalizeMethod(init.method ?? source?.#method ?? "GET");
+    this.#headers = new Headers(init.headers ?? source?.#headers);
+    this.#signal = init.signal ?? source?.#signal ?? null;
+
+    let state;
+    if (init.body !== undefined && init.body !== null) {
+      if (this.#method === "GET" || this.#method === "HEAD") {
+        throw new TypeError("Request with GET/HEAD method cannot have body");
+      }
+      let contentType;
+      [state, contentType] = extractBody(init.body);
+      if (contentType !== null && !this.#headers.has("content-type")) {
+        this.#headers.append("content-type", contentType);
+      }
+    } else if (source !== null) {
+      // The body moves to the new request and the source counts as used.
+      const sourceState = bodies.get(source);
+      if (bodyUsed(sourceState)) {
+        throw new TypeError("Request body already consumed");
+      }
+      state = { ...sourceState, used: false };
+      sourceState.used = state.bytes !== null || state.stream !== null;
+    } else {
+      [state] = extractBody(null);
+    }
+    bodies.set(this, state);
+  }
+
+  get method() {
+    return this.#method;
+  }
+
+  get url() {
+    return this.#url;
+  }
+
+  get headers() {
+    return this.#headers;
+  }
+
+  get signal() {
+    this.#signal ??= new AbortController().signal;
+    return this.#signal;
+  }
+
+  clone() {
+    const clone = new Request(this.#url, {
+      method: this.#method,
+      headers: this.#headers,
+      signal: this.#signal,
+    });
+    bodies.set(clone, cloneBody(bodies.get(this)));
+    return clone;
+  }
+
+  get [Symbol.toStringTag]() {
+    return "Request";
+  }
+}
+mixinBody(Request);
+
+// --- Response --------------------------------------------------------------
+
+const NULL_BODY_STATUS = [101, 103, 204, 205, 304];
+const REDIRECT_STATUS = [301, 302, 303, 307, 308];
+
+class Response {
+  #status;
+  #statusText;
+  #headers;
+
+  constructor(body = null, init = {}) {
+    init ??= {};
+    const status = init.status === undefined ? 200 : Number(init.status);
+    if (!Number.isInteger(status) || status < 200 || status > 599) {
+      throw new RangeError(`Invalid response status: ${init.status}`);
+    }
+    const statusText = String(init.statusText ?? "");
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(statusText)) {
+      throw new TypeError("Invalid response status text");
+    }
+    this.#status = status;
+    this.#statusText = statusText;
+    this.#headers = new Headers(init.headers);
+
+    const [state, contentType] = extractBody(body);
+    if (body !== null && body !== undefined) {
+      if (NULL_BODY_STATUS.includes(status)) {
+        throw new TypeError(`Response with status ${status} cannot have body`);
+      }
+      if (contentType !== null && !this.#headers.has("content-type")) {
+        this.#headers.append("content-type", contentType);
+      }
+    }
+    bodies.set(this, state);
+  }
+
+  static json(data, init = {}) {
+    const text = JSON.stringify(data);
+    if (text === undefined) {
+      throw new TypeError("Value is not JSON serializable");
+    }
+    // A content-type given in init wins, as in the Fetch standard.
+    const headers = new Headers(init?.headers);
+    if (!headers.has("content-type")) {
+      headers.set("content-type", "application/json");
+    }
+    return new Response(text, { ...init, headers });
+  }
+
+  static redirect(url, status = 302) {
+    if (!REDIRECT_STATUS.includes(status)) {
+      throw new RangeError(`Invalid redirect status: ${status}`);
+    }
+    const location = new URL(String(url)).href;
+    return new Response(null, { status, headers: { location } });
+  }
+
+  get status() {
+    return this.#status;
+  }
+
+  get statusText() {
+    return this.#statusText;
+  }
+
+  get ok() {
+    return this.#status >= 200 && this.#status <= 299;
+  }
+
+  get headers() {
+    return this.#headers;
+  }
+
+  get type() {
+    return "default";
+  }
+
+  get url() {
+    return "";
+  }
+
+  get redirected() {
+    return false;
+  }
+
+  clone() {
+    const clone = new Response(null, {
+      status: this.#status,
+      statusText: this.#statusText,
+      headers: this.#headers,
+    });
+    bodies.set(clone, cloneBody(bodies.get(this)));
+    return clone;
+  }
+
+  get [Symbol.toStringTag]() {
+    return "Response";
+  }
+}
+mixinBody(Response);
+
+// --- Deno.serve and the host entry point -----------------------------------
+
+let serveHandler = null;
+const serveInfo = Object.freeze({});
+
+/**
+ * Called by the host for each invocation with
+ * `{ method, url, headers: [[name, value]], body: Uint8Array | null }`.
+ * Resolves to `{ status, headers: [[name, value]], body: Uint8Array }`.
+ */
+async function dispatch(raw) {
+  const hasBody = raw.body !== null && raw.method !== "GET" &&
+    raw.method !== "HEAD";
+  const request = new Request(raw.url, {
+    method: raw.method,
+    headers: raw.headers,
+    body: hasBody ? raw.body : null,
+  });
+  const response = await serveHandler(request, serveInfo);
+  if (!(response instanceof Response)) {
+    throw new TypeError(
+      "Return value from serve handler must be a response or a promise resolving to a response",
+    );
+  }
+  return {
+    status: response.status,
+    headers: headerList(response.headers).map(([name, value]) => [name, value]),
+    body: await consumeBody(response),
+  };
+}
+
+function serve(optionsOrHandler, maybeHandler = undefined) {
+  let handler = null;
+  if (typeof optionsOrHandler === "function") {
+    handler = optionsOrHandler;
+  } else if (typeof maybeHandler === "function") {
+    handler = maybeHandler;
+  } else if (typeof optionsOrHandler?.handler === "function") {
+    handler = optionsOrHandler.handler;
+  }
+  if (handler === null) {
+    throw new TypeError("Deno.serve requires a handler function");
+  }
+  // The host counts calls, so a second call is a boot error even if the
+  // TypeError below is caught.
+  op_chispa_serve(dispatch);
+  if (serveHandler !== null) {
+    throw new TypeError("Deno.serve can only be called once");
+  }
+  serveHandler = handler;
+}
+
+const env = {
+  get(name) {
+    return op_chispa_env_get(String(name)) ?? undefined;
+  },
+};
+
+const console = new Console((message, level) => core.print(message, level > 1));
+
+const edgeRuntime = {
+  // Background tasks arrive in k2-01; until then the promise is only
+  // observed so that a rejection is logged instead of left unhandled.
+  waitUntil(promise) {
+    Promise.resolve(promise).catch((error) =>
+      console.error("EdgeRuntime.waitUntil promise rejected:", error)
+    );
+  },
+};
+
+// --- Globals ---------------------------------------------------------------
+
+function defineGlobal(name, value) {
+  Object.defineProperty(globalThis, name, {
+    value,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
+const globals = {
+  AbortController,
+  AbortSignal,
+  Blob,
+  ByteLengthQueuingStrategy,
+  CountQueuingStrategy,
+  CustomEvent,
+  DOMException,
+  ErrorEvent,
+  Event,
+  EventTarget,
+  File,
+  Headers,
+  ReadableByteStreamController,
+  ReadableStream,
+  ReadableStreamBYOBReader,
+  ReadableStreamBYOBRequest,
+  ReadableStreamDefaultController,
+  ReadableStreamDefaultReader,
+  Request,
+  Response,
+  TextDecoder,
+  TextDecoderStream,
+  TextEncoder,
+  TextEncoderStream,
+  TransformStream,
+  TransformStreamDefaultController,
+  URL,
+  URLPattern,
+  URLSearchParams,
+  WritableStream,
+  WritableStreamDefaultController,
+  WritableStreamDefaultWriter,
+  atob,
+  btoa,
+  clearInterval,
+  clearTimeout,
+  console,
+  setInterval,
+  setTimeout,
+  structuredClone,
+};
+for (const name of Object.keys(globals)) {
+  defineGlobal(name, globals[name]);
+}
+
+defineGlobal("__chispaFinalize", () => {
+  delete globalThis.__chispaFinalize;
+  delete globalThis.__bootstrap;
+  defineGlobal("Deno", { serve, env });
+  defineGlobal("EdgeRuntime", edgeRuntime);
+});

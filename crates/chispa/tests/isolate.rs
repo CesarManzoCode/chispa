@@ -1,0 +1,66 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use chispa::isolate::InvokeError;
+use chispa::isolate::InvokeRequest;
+use chispa::isolate::Isolate;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+#[tokio::test]
+async fn serves_json_with_env_and_hides_internals() {
+    for use_snapshot in [true, false] {
+        let mut isolate = Isolate::new(use_snapshot);
+        let env = HashMap::from([("X".to_string(), "hola".to_string())]);
+        isolate
+            .bind(&fixture("env_json"), "index.ts", env)
+            .await
+            .unwrap();
+        let response = isolate
+            .invoke(InvokeRequest {
+                method: "GET".into(),
+                url: "http://localhost/p/f".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, br#"{"ok":true,"env":"hola"}"#);
+        let internals = response
+            .headers
+            .iter()
+            .find(|(name, _)| name == "x-internals")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            internals,
+            Some("undefined,undefined"),
+            "snapshot={use_snapshot}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn module_without_serve_is_boot_error() {
+    let mut isolate = Isolate::new(true);
+    let err = isolate
+        .bind(&fixture("no_serve"), "index.ts", HashMap::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, InvokeError::Boot(_)), "{err}");
+    assert_eq!(err.outcome(), "boot_error");
+}
+
+#[tokio::test]
+async fn import_outside_function_dir_fails() {
+    let mut isolate = Isolate::new(true);
+    let err = isolate
+        .bind(&fixture("escape/inner"), "index.ts", HashMap::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, InvokeError::Boot(_)), "{err}");
+    assert!(err.to_string().contains("../fuera.ts"), "{err}");
+}

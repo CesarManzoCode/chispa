@@ -24,6 +24,9 @@ APIs confirmadas leyendo el código fuente de esas versiones **[hecho, fuente]**
 - `JsRuntime::load_main_es_module_from_code`, `mod_evaluate`, `run_event_loop`, `poll_event_loop`.
 - Inspector: `JsRuntimeInspector::get_session_sender`, `create_local_session`, `InspectorSessionProxy`, `poll_sessions_from_event_loop` (`inspector.rs`).
 - deno_web 0.291.0 depende de deno_webidl, recibe `blob_store`, `maybe_location`, `enable_css_parser_features` y `bc` como opciones, y trae URL, URLPattern, console, streams, codificación de texto, timers, eventos, AbortSignal y Blob (antes eran deno_url y deno_console).
+- deno_core 0.413.0 no embebe en el binario las fuentes JS de las extensiones: `include_js_files!` las registra por ruta absoluta (`LoadedFromFsDuringSnapshot`). Sin snapshot, `JsRuntime::new` las lee de esas rutas; con snapshot, los `lazy_loaded_*` que el snapshot no consumió deben llegar en `RuntimeOptions::residual_lazy_js_sources` y `residual_lazy_esm_sources`, tablas ordenadas por especificador (`CreateSnapshotOutput::consumed_lazy_specifiers` dice cuáles se consumieron) (`extension_set.rs`, `modules/map/ext_script.rs`).
+- Los scripts de deno_web 0.291.0 son `lazy_loaded_js` y se cargan con `core.loadExtScript("ext:deno_web/<archivo>")`, que devuelve el objeto de exportaciones; `deno_webidl` 0.260.0 solo aporta `ext:deno_webidl/00_webidl.js`.
+- Al crear un runtime desde snapshot, `store_js_callbacks` lee `globalThis.Deno.core` (`runtime/jsruntime.rs`): el bootstrap snapshoteado no puede borrarlo; se quita después de crear el runtime.
 - deno_fetch 0.284.0 (sha256 `752387783c99f75ea6962bb88af3735baba9f4a9e66716eacd39586db0e28d99`) depende de deno_fs, deno_io, deno_tls y deno_permissions; por eso no se usa (CONTRACT D03).
 
 Comprobado en un programa de prueba desechable (deno_core 0.413.0, release, compiló en 3 min 41 s) **[hecho, local]**:
@@ -49,6 +52,8 @@ Comprobado en un programa de prueba desechable (deno_core 0.413.0, release, comp
 | arc-swap | 1.9.5 | `84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5` |
 | serde_json | 1.0.154 | `e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6` |
 | libc | 0.2.191 | `65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a` |
+| serde (derive) | 1.0.229 | `4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba` |
+| deno_error (la que fija deno_web con `=`) | 0.7.1 | `bfafd2219b29886a71aecbb3449e462deed1b2c474dc5b12f855f0e58c478931` |
 
 Un mini sprint puede añadir un crate pequeño que no esté aquí (por ejemplo `uuid` o `base64`) si lo anota en esta tabla con versión y sha256 de crates.io.
 

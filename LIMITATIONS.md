@@ -15,6 +15,7 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - Con una sesión de inspector abierta, la función inspeccionada corre sin límites de CPU ni de reloj de pared.
 - `fetch`, `Request`, `Response` y `Headers` son una implementación propia de un subconjunto del estándar, no la de Deno.
 - No hay `Deno.connect`, Web Workers, `node:` modules ni importación de módulos remotos.
+- Con `snapshot.enabled=false` el runtime lee el JS de deno_web, deno_webidl y el bootstrap de chispa desde las rutas donde se compiló (registro de cargo y `crates/chispa/src/js/`): ese modo solo funciona en la máquina que compiló el binario.
 
 ## Nivel microVM
 
