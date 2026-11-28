@@ -1,0 +1,4 @@
+{
+  "entrypoint": "index.js",
+  "env": { "OWNER_ONLY": "owner-only-marker" }
+}

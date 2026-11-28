@@ -10,7 +10,11 @@
 // Extension sources must be 7-bit ASCII.
 
 import { core } from "ext:core/mod.js";
-import { op_chispa_env_get, op_chispa_serve } from "ext:core/ops";
+import {
+  op_chispa_console,
+  op_chispa_env_get,
+  op_chispa_serve,
+} from "ext:core/ops";
 
 const { URL, URLSearchParams } = core.loadExtScript("ext:deno_web/00_url.js");
 const { URLPattern } = core.loadExtScript("ext:deno_web/01_urlpattern.js");
@@ -577,7 +581,26 @@ const env = {
   },
 };
 
-const console = new Console((message, level) => core.print(message, level > 1));
+// Console output goes to the host, which redacts it and writes it to
+// console.jsonl. deno_web prints log and info with the same level, so each
+// method records its own name while it runs.
+const PRINT_LEVELS = ["debug", "log", "warn", "error", "error"];
+let consoleLevel = null;
+const console = new Console((message, level) =>
+  op_chispa_console(consoleLevel ?? PRINT_LEVELS[level] ?? "log", message)
+);
+for (const name of ["debug", "log", "info", "warn", "error"]) {
+  const print = console[name];
+  console[name] = (...args) => {
+    const outer = consoleLevel;
+    consoleLevel = name;
+    try {
+      print(...args);
+    } finally {
+      consoleLevel = outer;
+    }
+  };
+}
 
 const edgeRuntime = {
   // Background tasks arrive in k2-01; until then the promise is only

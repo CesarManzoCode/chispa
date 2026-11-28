@@ -218,7 +218,7 @@ fn load_version(project: &str, function: &str, number: u64, dir: &Path) -> io::R
 }
 
 /// Project and function names: 1 to 64 of `[A-Za-z0-9_-]`.
-fn check_name(kind: &str, name: &str) -> Result<(), String> {
+pub(crate) fn check_name(kind: &str, name: &str) -> Result<(), String> {
     let valid = !name.is_empty()
         && name.len() <= 64
         && name

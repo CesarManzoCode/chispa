@@ -1,16 +1,16 @@
 //! `chispa serve`: the public server, which routes `/<project>/<function>`
 //! and `/<project>/<function>/<rest>` to the live version of the function,
-//! and the admin API (vault/CONTRACT.md §3, §4, §7 and §14).
+//! and the admin API (vault/CONTRACT.md §3, §4, §5, §6, §7 and §14).
+//!
+//! Every log line and every error message about a function goes through
+//! the `Redactor` of src/redact.rs before it leaves the process.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::fs::File;
 use std::io;
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Instant;
 use std::time::SystemTime;
 
@@ -34,7 +34,11 @@ use tokio::net::TcpListener;
 use crate::config::Config;
 use crate::isolate::InvokeError;
 use crate::isolate::InvokeRequest;
+use crate::redact::JsonlLog;
+use crate::redact::Redactor;
+use crate::secrets::Secrets;
 use crate::store::Store;
+use crate::store::check_name;
 use crate::worker::Workers;
 
 type Body = Full<Bytes>;
@@ -48,7 +52,9 @@ pub struct Running {
 struct State {
     store: Store,
     workers: Workers,
-    invocations: Mutex<File>,
+    secrets: Arc<Secrets>,
+    redactor: Arc<Redactor>,
+    invocations: JsonlLog,
     public: SocketAddr,
 }
 
@@ -57,11 +63,14 @@ struct State {
 /// multi-threaded tokio runtime, which keeps serving afterwards.
 pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
     let store = Store::open(data, config.max_isolates_per_function)?;
+    let secrets = Arc::new(Secrets::open(data)?);
+    let redactor = Arc::new(Redactor::new(secrets.clone()));
     std::fs::create_dir_all(data.join("logs"))?;
-    let invocations = File::options()
-        .create(true)
-        .append(true)
-        .open(data.join("logs/invocations.jsonl"))?;
+    let invocations = JsonlLog::open(&data.join("logs/invocations.jsonl"), redactor.clone())?;
+    let console = Arc::new(JsonlLog::open(
+        &data.join("logs/console.jsonl"),
+        redactor.clone(),
+    )?);
 
     let public_listener = TcpListener::bind(&config.listen).await?;
     let admin_listener = TcpListener::bind(&config.admin_listen).await?;
@@ -70,8 +79,15 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
 
     let state = Arc::new(State {
         store,
-        workers: Workers::start(config.workers, config.snapshot.enabled),
-        invocations: Mutex::new(invocations),
+        workers: Workers::start(
+            config.workers,
+            config.snapshot.enabled,
+            secrets.clone(),
+            console,
+        ),
+        secrets,
+        redactor,
+        invocations,
         public,
     });
     tokio::spawn(accept(public_listener, state.clone(), false));
@@ -174,7 +190,10 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
     let started = Instant::now();
     let outcome = {
         let _permit = target.permits.clone().acquire_owned().await;
-        state.workers.invoke(version.clone(), invoke_request).await
+        state
+            .workers
+            .invoke(version.clone(), invocation_id.clone(), invoke_request)
+            .await
     };
     let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
 
@@ -211,8 +230,10 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
                 InvokeError::Limit(limit) => StatusCode::from_u16(limit.status())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             };
+            // The message may quote a secret the function threw.
+            let message = state.redactor.redact(&version.project, &error.to_string());
             eprintln!(
-                "chispa: {}/{} v{} {invocation_id}: {error}",
+                "chispa: {}/{} v{} {invocation_id}: {message}",
                 version.project, version.function, version.number
             );
             (error_response(status, error.outcome()), error.outcome())
@@ -237,10 +258,7 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
         "cpu_ms": (outcome.cpu_ms * 1000.0).round() / 1000.0,
         "memory_bytes": outcome.memory_bytes,
     });
-    let mut invocations = state.invocations.lock().unwrap();
-    if let Err(error) = writeln!(invocations, "{line}") {
-        eprintln!("chispa: write invocations.jsonl: {error}");
-    }
+    state.invocations.append(&version.project, line);
     response
 }
 
@@ -279,6 +297,37 @@ async fn serve_admin(state: &State, request: Request<Incoming>) -> Response<Body
                 Err(message) => admin_error(StatusCode::BAD_REQUEST, &message),
             }
         }
+        (&Method::PUT, ["_chispa", "v1", "projects", project, "secrets"]) => {
+            if let Err(message) = check_name("project", project) {
+                return admin_error(StatusCode::BAD_REQUEST, &message);
+            }
+            let body = match request.into_body().collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(_) => return admin_error(StatusCode::BAD_REQUEST, "unreadable body"),
+            };
+            // The serde error could quote a value: do not echo it.
+            let values: BTreeMap<String, String> = match serde_json::from_slice(&body) {
+                Ok(values) => values,
+                Err(_) => {
+                    return admin_error(
+                        StatusCode::BAD_REQUEST,
+                        "expected a JSON object of string values",
+                    );
+                }
+            };
+            if let Err(message) = state.secrets.set(project, values) {
+                return admin_error(StatusCode::BAD_REQUEST, &message);
+            }
+            // Free isolates still hold the old secrets.
+            state.workers.recycle(Some(project)).await;
+            let mut response = Response::new(Body::default());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            response
+        }
+        (&Method::POST, ["_chispa", "v1", "pool", "recycle"]) => {
+            let destroyed = state.workers.recycle(None).await;
+            json_response(StatusCode::OK, json!({ "destroyed": destroyed }))
+        }
         _ => json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" })),
     }
 }
@@ -294,7 +343,7 @@ fn admin_error(status: StatusCode, message: &str) -> Response<Body> {
 
 /// UTC timestamp in RFC 3339 with milliseconds, e.g.
 /// `2026-11-28T12:34:56.789Z`.
-fn rfc3339(time: SystemTime) -> String {
+pub(crate) fn rfc3339(time: SystemTime) -> String {
     let since_epoch = time
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();

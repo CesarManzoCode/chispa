@@ -304,9 +304,14 @@ Razón: mientras un isolate ejecuta JS su worker no atiende sus propios temporiz
 Decisión: un despliegue con `limits.memory_mb` < 32 se rechaza (k1-03).
 Razón: si el heap no alcanza para crear el isolate desde el snapshot, V8 se queda sin memoria antes de que exista el callback de heap y aborta el proceso [hipótesis]; 32 MiB es el límite con el que se midió una creación y un corte sin caída (`vault/RESEARCH.md` §1); no se midieron límites menores.
 
+**D23. Secretos por proyecto, cambio por generación y escritura parcial.**
+Decisión: un `PUT .../secrets` agrega o reemplaza los nombres dados y conserva los demás; un secreto con el mismo nombre que una entrada de `env` del `function.json` gana. Cada cambio de secretos de un proyecto tiene un número de generación; un isolate recuerda la generación con la que se ligó y, si ya no es la vigente, no vuelve al pool al terminar su invocación (los libres se destruyen en el momento del cambio). El redactor también se aplica a los mensajes de error que el host escribe en su stderr (k1-04).
+Razón: `chispa secrets set NAME=VALUE...` nombra solo algunos secretos, así que reemplazar el mapa entero borraría los otros; la generación cubre el isolate que estaba ocupado cuando cambió el secreto, que de otro modo volvería libre con el valor viejo; el stderr del proceso acaba en archivos de las pruebas, que `secrets_scan.py` recorre.
+
 ## 17. Contradicciones resueltas
 
 - La idea habla de "límites por proceso con cgroups v2 o red TAP que requieran sudo"; el diseño no usa ninguno (D02, D06), así que ese criterio se cumple con `privileges.py`, que comprueba que ningún criterio los necesita.
 - La investigación supuso que el nivel microVM exigía sudo; en esta máquina no (D06). Se mantiene la salida 77 para máquinas sin KVM, como pide la idea.
 - La investigación (01-dominio) da por supuesto `initialize` en MCP; la especificación vigente lo quitó (D17).
 - Supabase activa `verify_jwt` por defecto; chispa lo deja en `false` por defecto para que cada prueba active solo lo que comprueba. La compatibilidad del contrato no cambia: el campo existe con el mismo significado.
+- §1 habla de "variables de entorno y secretos por función" y §5 de secretos del proyecto: manda §5. Los secretos los ven todas las funciones del proyecto; lo propio de cada función es el `env` de su `function.json`. `isolation.py` prueba, entre funciones del mismo proyecto, que una no lee el `env` de la otra (k1-04).

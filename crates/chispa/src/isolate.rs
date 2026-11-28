@@ -34,6 +34,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::extension;
+use crate::extension::ConsoleSink;
 use crate::extension::FunctionEnv;
 use crate::extension::ServeState;
 use crate::limits::Limit;
@@ -143,7 +144,10 @@ impl<F: Future> Future for Entered<F> {
         let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw) };
         unsafe { isolate.enter() };
         let meter = self.meter.clone();
-        let inner = self.inner.as_mut().expect("inner future is present until drop");
+        let inner = self
+            .inner
+            .as_mut()
+            .expect("inner future is present until drop");
         let result = meter.account(|| inner.as_mut().poll(cx));
         meter.record_heap(isolate.get_heap_statistics().used_heap_size());
         unsafe { isolate.exit() };
@@ -224,6 +228,11 @@ impl Isolate {
     /// Usage and termination state of this isolate.
     pub fn meter(&self) -> Arc<Meter> {
         self.meter.clone()
+    }
+
+    /// Sets where the `console` output of the next invocation goes.
+    pub fn set_console(&mut self, sink: ConsoleSink) {
+        self.runtime.op_state().borrow_mut().put(sink);
     }
 
     /// Binds the isolate to a function version: its directory, entrypoint

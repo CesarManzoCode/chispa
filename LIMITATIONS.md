@@ -12,6 +12,9 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 
 - Todos los isolates comparten un proceso. El isolate es una frontera lógica: un fallo de V8 (un bug del JIT o Spectre) podría cruzarla. La frontera fuerte es el nivel microVM.
 - La redacción de secretos solo encuentra apariciones literales del valor; un secreto transformado (en base64, partido o cifrado) por la función no se detecta.
+- La redacción reemplaza toda aparición del valor: un secreto corto o común (por ejemplo `1` o `true`) también borra ese texto donde aparezca sin ser secreto.
+- Los secretos son por proyecto: todas las funciones de un proyecto ven los mismos.
+- La salida de `console` de un temporizador que se dispara después de responder se registra con la invocación siguiente de ese isolate, que es cuando vuelve a correr su event loop.
 - Con una sesión de inspector abierta, la función inspeccionada corre sin límites de CPU ni de reloj de pared.
 - `fetch`, `Request`, `Response` y `Headers` son una implementación propia de un subconjunto del estándar, no la de Deno.
 - No hay `Deno.connect`, Web Workers, `node:` modules ni importación de módulos remotos.

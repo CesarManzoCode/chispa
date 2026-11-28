@@ -38,6 +38,27 @@ enum Command {
         /// Function directory, with function.json.
         dir: PathBuf,
     },
+    /// Manages project secrets.
+    Secrets {
+        #[command(subcommand)]
+        command: SecretsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsCommand {
+    /// Adds or replaces secrets of a project; prints their names, never
+    /// their values.
+    Set {
+        /// Admin API base URL, e.g. http://127.0.0.1:9701.
+        #[arg(long)]
+        admin: String,
+        #[arg(long)]
+        project: String,
+        /// One or more NAME=VALUE pairs.
+        #[arg(required = true)]
+        pairs: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -49,6 +70,14 @@ fn main() -> ExitCode {
             function,
             dir,
         } => deploy(&admin, &project, &function, &dir),
+        Command::Secrets {
+            command:
+                SecretsCommand::Set {
+                    admin,
+                    project,
+                    pairs,
+                },
+        } => set_secrets(&admin, &project, &pairs),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -101,6 +130,34 @@ fn deploy(admin: &str, project: &str, function: &str, dir: &Path) -> Result<(), 
             String::from_utf8_lossy(&response.body)
         )),
     }
+}
+
+fn set_secrets(admin: &str, project: &str, pairs: &[String]) -> Result<(), String> {
+    let mut secrets = BTreeMap::new();
+    for pair in pairs {
+        // The argument is not echoed: it may be a value.
+        let (name, value) = pair
+            .split_once('=')
+            .ok_or("expected NAME=VALUE: an argument has no '='")?;
+        secrets.insert(name.to_string(), value.to_string());
+    }
+    let body = serde_json::to_string(&secrets).map_err(|e| e.to_string())?;
+    let url = format!(
+        "{}/_chispa/v1/projects/{project}/secrets",
+        admin.trim_end_matches('/')
+    );
+    let response = chispa::client::request("PUT", &url, body.as_bytes())
+        .map_err(|e| format!("secrets to {url}: {e}"))?;
+    if response.status != 204 {
+        return Err(format!(
+            "secrets set failed with {}: {}",
+            response.status,
+            String::from_utf8_lossy(&response.body)
+        ));
+    }
+    let names: Vec<&str> = secrets.keys().map(String::as_str).collect();
+    println!("secrets set {project}: {}", names.join(","));
+    Ok(())
 }
 
 /// Reads every file under `dir` into `files`, keyed by its `/`-separated

@@ -1,5 +1,5 @@
-//! The `chispa` deno_core extension: the ops behind `Deno.serve` and
-//! `Deno.env.get`, the bootstrap JS, and the extension list shared by the
+//! The `chispa` deno_core extension: the ops behind `Deno.serve`,
+//! `Deno.env.get` and `console`, the bootstrap JS, and the extension list shared by the
 //! snapshot built in `build.rs` and every runtime created from it.
 //!
 //! `build.rs` includes this file with `#[path]`, so it may only depend on
@@ -25,6 +25,11 @@ pub struct ServeState {
     pub calls: u32,
 }
 
+/// Where `console` output goes: called with the level (`debug`, `log`,
+/// `info`, `warn` or `error`) and the message. The worker installs one per
+/// invocation; without it the output is dropped.
+pub struct ConsoleSink(pub Box<dyn Fn(&str, &str)>);
+
 /// Names with this prefix are reserved for the host and never exposed.
 pub const RESERVED_ENV_PREFIX: &str = "CHISPA_";
 
@@ -48,10 +53,17 @@ fn op_chispa_env_get(state: &mut OpState, #[string] name: String) -> Option<Stri
         .and_then(|env| env.0.get(&name).cloned())
 }
 
+#[op2]
+fn op_chispa_console(state: &mut OpState, #[string] level: String, #[string] message: String) {
+    if let Some(sink) = state.try_borrow::<ConsoleSink>() {
+        (sink.0)(&level, message.strip_suffix('\n').unwrap_or(&message));
+    }
+}
+
 deno_core::extension!(
     chispa,
     deps = [deno_webidl, deno_web],
-    ops = [op_chispa_serve, op_chispa_env_get],
+    ops = [op_chispa_serve, op_chispa_env_get, op_chispa_console],
     esm_entry_point = "ext:chispa/bootstrap.js",
     esm = [dir "src/js", "bootstrap.js"],
     state = |state| {

@@ -48,7 +48,10 @@ fn limits_terminate_and_the_worker_keeps_serving() {
         r#"Deno.serve(() => new Response("healthy"));"#,
     );
 
-    for (function, code) in [("spin", "cpu_time_exceeded"), ("hog", "memory_limit_exceeded")] {
+    for (function, code) in [
+        ("spin", "cpu_time_exceeded"),
+        ("hog", "memory_limit_exceeded"),
+    ] {
         let cut = client::request("GET", &format!("{public}/limits/{function}"), b"").unwrap();
         assert_eq!(cut.status, 546, "{function}");
         assert_eq!(cut.header("x-chispa-error"), Some(code));
@@ -72,5 +75,9 @@ fn limits_terminate_and_the_worker_keeps_serving() {
         outcomes,
         ["cpu_time_exceeded", "ok", "memory_limit_exceeded", "ok"]
     );
-    assert!(lines[0]["cpu_ms"].as_f64().unwrap() >= 100.0, "{}", lines[0]);
+    assert!(
+        lines[0]["cpu_ms"].as_f64().unwrap() >= 100.0,
+        "{}",
+        lines[0]
+    );
 }

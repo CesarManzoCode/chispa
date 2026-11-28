@@ -1,6 +1,12 @@
 //! Module loader of a function: it only resolves relative specifiers that
 //! stay inside the directory of the bound function version, and transpiles
 //! TypeScript with deno_ast. Any other specifier fails.
+//!
+//! Static imports and dynamic `import()` both go through `resolve` (deno_core
+//! passes `ResolutionKind::DynamicImport` for the latter), so a rejected
+//! `import()` rejects its promise with the same `TypeError`. `ext:`
+//! specifiers never reach a user module: deno_core refuses them unless the
+//! referrer is internal.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
