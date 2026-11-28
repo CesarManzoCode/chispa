@@ -28,7 +28,10 @@ pub struct ServeState {
 /// Where `console` output goes: called with the level (`debug`, `log`,
 /// `info`, `warn` or `error`) and the message. The worker installs one per
 /// invocation; without it the output is dropped.
-pub struct ConsoleSink(pub Box<dyn Fn(&str, &str)>);
+pub struct ConsoleSink(pub Box<ConsoleFn>);
+
+/// Callback behind [`ConsoleSink`]: `(level, message)`.
+pub type ConsoleFn = dyn Fn(&str, &str);
 
 /// Names with this prefix are reserved for the host and never exposed.
 pub const RESERVED_ENV_PREFIX: &str = "CHISPA_";
@@ -53,7 +56,7 @@ fn op_chispa_env_get(state: &mut OpState, #[string] name: String) -> Option<Stri
         .and_then(|env| env.0.get(&name).cloned())
 }
 
-#[op2]
+#[op2(fast)]
 fn op_chispa_console(state: &mut OpState, #[string] level: String, #[string] message: String) {
     if let Some(sink) = state.try_borrow::<ConsoleSink>() {
         (sink.0)(&level, message.strip_suffix('\n').unwrap_or(&message));

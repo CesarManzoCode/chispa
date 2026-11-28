@@ -125,6 +125,9 @@ struct Worker {
 
 pub struct Workers {
     workers: Vec<Worker>,
+    /// Held while choosing a worker and counting the invocation on it, so
+    /// invocations admitted at the same time see each other's load.
+    dispatch: Mutex<()>,
 }
 
 impl Workers {
@@ -162,7 +165,10 @@ impl Workers {
                 }
             })
             .collect();
-        Workers { workers }
+        Workers {
+            workers,
+            dispatch: Mutex::default(),
+        }
     }
 
     /// Destroys the free isolates of `project`, or of every project and the
@@ -203,6 +209,7 @@ impl Workers {
         request: InvokeRequest,
     ) -> Outcome {
         let key = version.key();
+        let dispatch = self.dispatch.lock().unwrap();
         let worker = self
             .workers
             .iter()
@@ -212,6 +219,7 @@ impl Workers {
             })
             .expect("at least one worker");
         worker.active.fetch_add(1, Ordering::Relaxed);
+        drop(dispatch);
         let wall = Duration::from_millis(version.limits.wall_ms);
         let control = Arc::new(Mutex::new(Control::default()));
         let (reply, outcome) = oneshot::channel();
@@ -432,11 +440,7 @@ async fn handle(job: Job, pools: Rc<Pools>) {
     // Never reused after an error or a termination, once the secrets of
     // its project changed or once its version is drained.
     let current = shared.secrets.get(&version.project).generation;
-    if enabled
-        && outcome.result.is_ok()
-        && current == secrets.generation
-        && !version.drained()
-    {
+    if enabled && outcome.result.is_ok() && current == secrets.generation && !version.drained() {
         pools
             .warm
             .borrow_mut()

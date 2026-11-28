@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use chispa::client;
 use chispa::config::Config;
+use chispa::config::PoolConfig;
 use serde_json::json;
 
 const SECRET: &str = "isolation-test-secret-41f0";
@@ -20,11 +21,16 @@ fn get_json(url: &str) -> serde_json::Value {
 fn another_project_sees_neither_secret_nor_global() {
     let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("isolation-test-data");
     let _ = std::fs::remove_dir_all(&data);
-    // One worker, so every isolate shares the thread and the pool.
+    // One worker, so every isolate shares the thread and the pool. No blank
+    // isolates, so recycle counts only the bound free ones.
     let config = Config {
         listen: "127.0.0.1:0".into(),
         admin_listen: "127.0.0.1:0".into(),
         workers: 1,
+        pool: PoolConfig {
+            blank_per_worker: 0,
+            ..PoolConfig::default()
+        },
         ..Config::default()
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
