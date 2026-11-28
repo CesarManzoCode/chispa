@@ -82,6 +82,7 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
         workers: Workers::start(
             config.workers,
             config.snapshot.enabled,
+            config.pool.clone(),
             secrets.clone(),
             console,
         ),

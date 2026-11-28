@@ -13,7 +13,19 @@ pub struct Config {
     pub admin_listen: String,
     pub workers: usize,
     pub max_isolates_per_function: usize,
+    pub pool: PoolConfig,
     pub snapshot: SnapshotConfig,
+}
+
+/// Blank and warm isolate pools (vault/CONTRACT.md §6).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PoolConfig {
+    pub enabled: bool,
+    pub blank_per_worker: usize,
+    pub idle_ttl_ms: u64,
+    pub max_idle_total: usize,
+    pub rss_high_water_mb: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,7 +41,20 @@ impl Default for Config {
             admin_listen: "127.0.0.1:9701".into(),
             workers: 4,
             max_isolates_per_function: 8,
+            pool: PoolConfig::default(),
             snapshot: SnapshotConfig::default(),
+        }
+    }
+}
+
+impl Default for PoolConfig {
+    fn default() -> PoolConfig {
+        PoolConfig {
+            enabled: true,
+            blank_per_worker: 2,
+            idle_ttl_ms: 60_000,
+            max_idle_total: 64,
+            rss_high_water_mb: 2048,
         }
     }
 }

@@ -4,9 +4,16 @@
 //! invocations and, among those, to one with a free isolate of that version
 //! (vault/CONTRACT.md D20).
 //!
-//! After a successful invocation the isolate goes back, free, to its
-//! version; after an error or a termination by a limit it is destroyed.
-//! Pool limits and expiry arrive with the full pool.
+//! Each worker keeps `pool.blank_per_worker` blank isolates, created with
+//! the default heap and not bound yet, and refills them in the background
+//! after using one; a function with another `memory_mb` creates its own
+//! isolate instead. After a successful invocation the isolate goes back,
+//! free, to its version (src/pool.rs); after an error or a termination by a
+//! limit it is destroyed. Free isolates expire after `pool.idle_ttl_ms` and
+//! are evicted, least recently used first, while the process holds more
+//! than `pool.max_idle_total` or its RSS passes `pool.rss_high_water_mb`
+//! (vault/CONTRACT.md §6). With `pool.enabled=false` every invocation
+//! creates an isolate and destroys it afterwards.
 //!
 //! An isolate is bound with the `env` of its version plus the secrets of
 //! its project at that moment, and remembers their generation: once the
@@ -18,6 +25,7 @@
 //! on the worker's, because a worker running JS cannot fire its own timers
 //! (vault/CONTRACT.md D21).
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -27,12 +35,14 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
+use crate::config::PoolConfig;
 use crate::extension::ConsoleSink;
 use crate::extension::RESERVED_ENV_PREFIX;
 use crate::isolate::InvokeError;
@@ -40,7 +50,10 @@ use crate::isolate::InvokeRequest;
 use crate::isolate::InvokeResponse;
 use crate::isolate::Isolate;
 use crate::limits::Limit;
+use crate::limits::Limits;
 use crate::limits::Meter;
+use crate::pool::WarmPool;
+use crate::pool::rss_mb;
 use crate::redact::JsonlLog;
 use crate::secrets::Secrets;
 use crate::server::rfc3339;
@@ -77,8 +90,8 @@ struct Control {
 /// What a worker thread is asked to do.
 enum Message {
     Invoke(Job),
-    /// Destroy the free isolates of one project, or all of them, and reply
-    /// with how many.
+    /// Destroy the free isolates of one project, or all of them and the
+    /// blank ones, and reply with how many.
     Recycle {
         project: Option<String>,
         reply: oneshot::Sender<usize>,
@@ -91,6 +104,9 @@ type IdleCounts = Arc<Mutex<HashMap<VersionKey, usize>>>;
 /// What every worker thread shares with the rest of the process.
 struct Shared {
     use_snapshot: bool,
+    pool: PoolConfig,
+    /// Free bound isolates in every worker.
+    idle_total: Arc<AtomicUsize>,
     secrets: Arc<Secrets>,
     console: Arc<JsonlLog>,
 }
@@ -107,16 +123,19 @@ pub struct Workers {
 
 impl Workers {
     /// Starts `count` worker threads whose isolates are created from the
-    /// base snapshot if `use_snapshot`, see the project `secrets` and write
-    /// their `console` output to `console`.
+    /// base snapshot if `use_snapshot` and pooled as `pool` says, see the
+    /// project `secrets` and write their `console` output to `console`.
     pub fn start(
         count: usize,
         use_snapshot: bool,
+        pool: PoolConfig,
         secrets: Arc<Secrets>,
         console: Arc<JsonlLog>,
     ) -> Workers {
         let shared = Arc::new(Shared {
             use_snapshot,
+            pool,
+            idle_total: Arc::default(),
             secrets,
             console,
         });
@@ -140,8 +159,8 @@ impl Workers {
         Workers { workers }
     }
 
-    /// Destroys the free isolates of `project`, or of every project, in
-    /// every worker and returns how many there were.
+    /// Destroys the free isolates of `project`, or of every project and the
+    /// blank ones, in every worker and returns how many there were.
     pub async fn recycle(&self, project: Option<&str>) -> usize {
         let mut replies = Vec::new();
         for worker in &self.workers {
@@ -225,14 +244,15 @@ fn expire(control: &Mutex<Control>) -> Outcome {
     }
 }
 
-/// A free isolate and the generation of the secrets it was bound with.
-struct Free {
-    isolate: Isolate,
-    generation: u64,
+/// Isolates of one worker thread.
+struct Pools {
+    warm: RefCell<WarmPool<Isolate>>,
+    /// Blank isolates with the default heap, not bound yet.
+    blank: RefCell<Vec<Isolate>>,
+    refilling: Cell<bool>,
+    idle: IdleCounts,
+    shared: Arc<Shared>,
 }
-
-/// Free isolates of one worker, by version.
-type Pool = Rc<RefCell<HashMap<VersionKey, Vec<Free>>>>;
 
 fn run(mut jobs: mpsc::UnboundedReceiver<Message>, idle: IdleCounts, shared: Arc<Shared>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -241,36 +261,84 @@ fn run(mut jobs: mpsc::UnboundedReceiver<Message>, idle: IdleCounts, shared: Arc
         .expect("worker tokio runtime");
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async move {
-        let pool = Pool::default();
+        let ttl = Duration::from_millis(shared.pool.idle_ttl_ms);
+        let warm = WarmPool::new(ttl, shared.pool.max_idle_total, shared.idle_total.clone());
+        let pools = Rc::new(Pools {
+            warm: RefCell::new(warm),
+            blank: RefCell::default(),
+            refilling: Cell::new(false),
+            idle,
+            shared,
+        });
+        if pools.shared.pool.enabled {
+            refill(&pools);
+            tokio::task::spawn_local(sweep(pools.clone()));
+        }
         while let Some(message) = jobs.recv().await {
             match message {
                 Message::Invoke(job) => {
-                    tokio::task::spawn_local(handle(
-                        job,
-                        pool.clone(),
-                        idle.clone(),
-                        shared.clone(),
-                    ));
+                    tokio::task::spawn_local(handle(job, pools.clone()));
                 }
                 Message::Recycle { project, reply } => {
-                    let mut pool = pool.borrow_mut();
-                    let mut destroyed = 0;
-                    pool.retain(|key, free| {
-                        let matches = project.as_ref().is_none_or(|p| *p == key.0);
-                        if matches {
-                            destroyed += free.len();
-                        }
-                        !matches
-                    });
-                    publish_idle(&pool, &idle);
+                    let mut destroyed = pools.warm.borrow_mut().recycle(project.as_deref());
+                    if project.is_none() {
+                        destroyed += pools.blank.borrow_mut().drain(..).count();
+                    }
+                    publish_idle(&pools);
                     let _ = reply.send(destroyed);
+                    refill(&pools);
                 }
             }
         }
     });
 }
 
-async fn handle(job: Job, pool: Pool, idle: IdleCounts, shared: Arc<Shared>) {
+/// Starts creating blank isolates in the background, unless it is already
+/// doing it, until there are `pool.blank_per_worker`.
+fn refill(pools: &Rc<Pools>) {
+    let shared = &pools.shared;
+    let target = if shared.pool.enabled {
+        shared.pool.blank_per_worker
+    } else {
+        0
+    };
+    if pools.refilling.get() || pools.blank.borrow().len() >= target {
+        return;
+    }
+    pools.refilling.set(true);
+    let pools = pools.clone();
+    tokio::task::spawn_local(async move {
+        while pools.blank.borrow().len() < target {
+            // Invocations waiting on this worker run before each creation.
+            tokio::task::yield_now().await;
+            let isolate = Isolate::new(pools.shared.use_snapshot, Limits::default().memory_mb);
+            pools.blank.borrow_mut().push(isolate);
+        }
+        pools.refilling.set(false);
+    });
+}
+
+/// Expires and evicts free isolates on a timer.
+async fn sweep(pools: Rc<Pools>) {
+    let period = Duration::from_millis(pools.shared.pool.idle_ttl_ms.clamp(10, 1000));
+    let mut interval = tokio::time::interval(period);
+    loop {
+        interval.tick().await;
+        pools.warm.borrow_mut().expire(Instant::now());
+        evict_over_rss(&pools);
+        publish_idle(&pools);
+    }
+}
+
+/// Evicts least recently used free isolates while the RSS of the process
+/// passes `pool.rss_high_water_mb`.
+fn evict_over_rss(pools: &Pools) {
+    let high_water = pools.shared.pool.rss_high_water_mb;
+    let mut warm = pools.warm.borrow_mut();
+    while rss_mb().is_some_and(|rss| rss > high_water) && warm.evict_lru() {}
+}
+
+async fn handle(job: Job, pools: Rc<Pools>) {
     let Job {
         version,
         invocation_id,
@@ -278,25 +346,35 @@ async fn handle(job: Job, pool: Pool, idle: IdleCounts, shared: Arc<Shared>) {
         control,
         reply,
     } = job;
+    let shared = pools.shared.clone();
+    let enabled = shared.pool.enabled;
     let key = version.key();
-    let secrets = shared.secrets.get(&version.project);
-    let free = {
-        let mut pool = pool.borrow_mut();
-        // Free isolates of older versions of this function, or bound with
-        // older secrets, are not used again: destroy them.
-        pool.retain(|k, _| k.0 != key.0 || k.1 != key.1 || k.2 >= key.2);
-        if let Some(free) = pool.get_mut(&key) {
-            free.retain(|f| f.generation == secrets.generation);
-        }
-        let free = pool.get_mut(&key).and_then(Vec::pop);
-        publish_idle(&pool, &idle);
-        free
-    };
-
     let limits = version.limits;
-    let (mut isolate, bound) = match free {
-        Some(free) => (free.isolate, true),
-        None => (Isolate::new(shared.use_snapshot, limits.memory_mb), false),
+    let secrets = shared.secrets.get(&version.project);
+    // Free isolates of older versions of this function, or bound with
+    // older secrets, are not used again: the pool destroys them.
+    let warm = if enabled {
+        let warm = pools.warm.borrow_mut().take(&key, secrets.generation);
+        publish_idle(&pools);
+        warm
+    } else {
+        None
+    };
+    let (mut isolate, bound) = match warm {
+        Some(isolate) => (isolate, true),
+        None => {
+            let blank = if enabled && limits.memory_mb == Limits::default().memory_mb {
+                pools.blank.borrow_mut().pop()
+            } else {
+                None
+            };
+            if blank.is_some() {
+                refill(&pools);
+            }
+            let isolate =
+                blank.unwrap_or_else(|| Isolate::new(shared.use_snapshot, limits.memory_mb));
+            (isolate, false)
+        }
     };
     isolate.set_console(console_sink(&shared, &version, &invocation_id));
     let meter = isolate.meter();
@@ -336,13 +414,13 @@ async fn handle(job: Job, pool: Pool, idle: IdleCounts, shared: Arc<Shared>) {
     // Never reused after an error or a termination, nor once the secrets
     // of its project changed.
     let current = shared.secrets.get(&version.project).generation;
-    if outcome.result.is_ok() && current == secrets.generation {
-        let mut pool = pool.borrow_mut();
-        pool.entry(key).or_default().push(Free {
-            isolate,
-            generation: secrets.generation,
-        });
-        publish_idle(&pool, &idle);
+    if enabled && outcome.result.is_ok() && current == secrets.generation {
+        pools
+            .warm
+            .borrow_mut()
+            .put(key, secrets.generation, isolate, Instant::now());
+        evict_over_rss(&pools);
+        publish_idle(&pools);
     } else {
         drop(isolate);
     }
@@ -383,11 +461,6 @@ fn console_sink(shared: &Shared, version: &Version, invocation_id: &str) -> Cons
     }))
 }
 
-fn publish_idle(pool: &HashMap<VersionKey, Vec<Free>>, idle: &IdleCounts) {
-    let counts = pool
-        .iter()
-        .filter(|(_, free)| !free.is_empty())
-        .map(|(key, free)| (key.clone(), free.len()))
-        .collect();
-    *idle.lock().unwrap() = counts;
+fn publish_idle(pools: &Pools) {
+    *pools.idle.lock().unwrap() = pools.warm.borrow().counts();
 }
