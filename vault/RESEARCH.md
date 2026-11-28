@@ -1,0 +1,107 @@
+# Investigación y fuentes de chispa
+
+Fuentes primarias con su revisión fijada. Fecha de consulta: 28 nov 2026. Lo marcado **[hecho, local]** se ejecutó en esta máquina (Arch Linux x86_64, 12 hilos, 16 GB, rustc 1.98.1); lo marcado **[hecho, fuente]** sale de la fuente citada en la revisión indicada.
+
+## 1. Motor JS: deno_core y V8
+
+Los crates de crates.io son inmutables; se fija versión y sha256 del `.crate`.
+
+| Crate | Versión | sha256 |
+| --- | --- | --- |
+| deno_core | 0.413.0 | `7ad7d5294f640fd99db08c455e2453c9860b1fa728b76fbdacf0eed3e308d48a` |
+| deno_v8 (fachada que usa deno_core) | 0.5.0 | `3dfb3151dcae150420c2fe784928b0dbce8897c6d8bc4bac7b54a5565e06b288` |
+| v8 (rusty_v8, el que resuelve deno_v8) | 150.4.0 | `42a978ff11f15b24e5c05a7123cf2b68f41e763546699781a924ef4e2cf43a49` |
+| deno_webidl | 0.260.0 | `7de03e5cc0901f948592021dc9046b2c5ebe80956014eacd9198d2b05d55ec89` |
+| deno_web | 0.291.0 | `8658d7955894408e10b53018f651435ca6418b873be2e0b7d98224f3493c20f2` |
+| deno_ast (transpilación de TS, feature `transpiling`) | 0.53.3 | `6f7c1384d87fc0a6439a065312fbef8f6ac6128689dbc2831b28b3a1d4f3a4e6` |
+
+APIs confirmadas leyendo el código fuente de esas versiones **[hecho, fuente]**:
+
+- `deno_core::RuntimeOptions { startup_snapshot, create_params, extensions, inspector, module_loader, .. }` (`runtime/jsruntime.rs`).
+- `JsRuntime::add_near_heap_limit_callback(FnMut(usize, usize) -> usize)` y `remove_near_heap_limit_callback`; `JsRuntime::v8_isolate()`; `JsRuntime::inspector()`.
+- `v8::CreateParams::heap_limits(initial, max)`; `Isolate::thread_safe_handle()`; `IsolateHandle::terminate_execution`, `cancel_terminate_execution`, `is_execution_terminating`; `Isolate::get_heap_statistics`.
+- `deno_core::snapshot::create_snapshot(CreateSnapshotOptions { cargo_manifest_dir, startup_snapshot, skip_op_registration, extensions, extension_transpiler, with_runtime_cb }, warmup_script)` → `CreateSnapshotOutput { output, files_loaded_during_snapshot, .. }`.
+- `JsRuntime::load_main_es_module_from_code`, `mod_evaluate`, `run_event_loop`, `poll_event_loop`.
+- Inspector: `JsRuntimeInspector::get_session_sender`, `create_local_session`, `InspectorSessionProxy`, `poll_sessions_from_event_loop` (`inspector.rs`).
+- deno_web 0.291.0 depende de deno_webidl, recibe `blob_store`, `maybe_location`, `enable_css_parser_features` y `bc` como opciones, y trae URL, URLPattern, console, streams, codificación de texto, timers, eventos, AbortSignal y Blob (antes eran deno_url y deno_console).
+- deno_fetch 0.284.0 (sha256 `752387783c99f75ea6962bb88af3735baba9f4a9e66716eacd39586db0e28d99`) depende de deno_fs, deno_io, deno_tls y deno_permissions; por eso no se usa (CONTRACT D03).
+
+Comprobado en un programa de prueba desechable (deno_core 0.413.0, release, compiló en 3 min 41 s) **[hecho, local]**:
+
+- Crear un `JsRuntime` fuera de un runtime tokio aborta el proceso ("V8 posted a delayed task…"): cada worker debe entrar a su runtime tokio antes de crear isolates.
+- Un hilo vigilante que llama a `terminate_execution` cortó `while(true){}` con 199 ms de CPU del hilo (`CLOCK_THREAD_CPUTIME_ID`); tras `cancel_terminate_execution` el mismo isolate volvió a ejecutar.
+- Con `heap_limits(0, 32 MiB)` y el callback de heap llamando a `terminate_execution`, una reserva sin límite se cortó en 29 ms y el proceso siguió vivo.
+- Snapshot base de 637176 bytes; `JsRuntime::new` desde snapshot 1.33 ms contra 6.36 ms sin snapshot (4.8×).
+- `libc::pthread_getcpuclockid` existe en libc 0.2.x para Linux.
+
+## 2. Otros crates fijados
+
+| Crate | Versión | sha256 |
+| --- | --- | --- |
+| tokio | 1.54.1 | `b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3` |
+| hyper | 1.13.0 | `229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3` |
+| hyper-util | 0.1.21 | `ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff` |
+| tokio-postgres | 0.7.18 | `a528f7d280f6d5b9cd149635c8705b0dd049754bc67d81d31fa25169a93809d3` |
+| jsonwebtoken | 12.0.0 | `f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b` |
+| tokio-tungstenite | 0.30.0 | `17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71` |
+| tokio-vsock | 0.7.3 | `676ade3d183052ca2703288b48f63a2e82633a24836ca279eb6724ab2a97b05d` |
+| clap | 4.6.10 | `50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3` |
+| arc-swap | 1.9.5 | `84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5` |
+| serde_json | 1.0.154 | `e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6` |
+| libc | 0.2.191 | `65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a` |
+
+Un mini sprint puede añadir un crate pequeño que no esté aquí (por ejemplo `uuid` o `base64`) si lo anota en esta tabla con versión y sha256 de crates.io.
+
+## 3. Firecracker
+
+- **Firecracker v1.18.0**, commit `eaf83bb718a559d324613d566eaf776b31a62340`. Binario `firecracker-v1.18.0-x86_64.tgz`, sha256 `1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd` (coincide con el `.sha256.txt` del release). https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0
+- API (de `firecracker_spec-v1.18.0.yaml` del release) **[hecho, fuente]**: `PUT /boot-source` (`kernel_image_path`, `boot_args`, `initrd_path`), `PUT /drives/{id}` (`path_on_host`, `is_root_device`, `is_read_only`), `PUT /machine-config` (`vcpu_count`, `mem_size_mib`), `PUT /vsock` (`guest_cid`, `uds_path`), `PATCH /vm` (`state: Paused|Resumed`), `PUT /snapshot/create` (`snapshot_type`, `snapshot_path`, `mem_file_path`), `PUT /snapshot/load` (`snapshot_path`, `mem_backend {backend_type, backend_path}`, `resume_vm`, `vsock_override {uds_path}`), `PUT /actions` (`InstanceStart`). CLI: `--api-sock`, `--config-file`, `--no-api`, `--id`, `--log-path`.
+- vsock híbrido (`docs/vsock.md` en v1.18.0): el host conecta al socket Unix `uds_path`, envía `CONNECT <puerto>\n` y recibe `OK <puerto>\n`; las conexiones del invitado al host van a `<uds_path>_<puerto>`.
+- Kernel invitado: `firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62` en `https://s3.amazonaws.com/spec.ccfc.min`, sha256 `a05918a04e7e6a62b09d7ba6a5cc5c192c6b6cf3bbc8a7278906dc93bf066ddc`; su `.config` trae `CONFIG_VIRTIO_VSOCKETS=y`, `CONFIG_BLK_DEV_INITRD=y`, `CONFIG_DEVTMPFS=y`. `docs/kernel-policy.md` en v1.18.0 da soporte a 6.18 como invitado hasta 2028-06-01 (6.1 terminó en 2026-09-02).
+- El jailer (`--uid`, `--gid`, `--chroot-base-dir`, `--cgroup`, `--netns`) necesita root; no se usa.
+- **[hecho, local]** Sin sudo: arrancó una microVM con initramfs y otra con rootfs ext4 creado con `mkfs.ext4 -d <dir> -E root_owner=0:0` (e2fsprogs 1.47.4); el invitado abrió un socket `AF_VSOCK`; pausa, snapshot `Full` (VM de 128 MiB: 134217728 bytes de memoria y 14136 de estado) y restore en 10 ms con la VM continuando su ejecución.
+
+## 4. Observabilidad
+
+- **OpenTelemetry Collector Contrib v0.166.0**, commit `d104c3ca0d4086782b1fc6a23c34df1fe6cc2497`, `otelcol-contrib_0.166.0_linux_amd64.tar.gz`, sha256 `928cb39c115d428c53211818b7e33cd8b26810b8896dc74e0bd13b8d1457c391` (coincide con el `.sha256` del release). Componentes confirmados con `otelcol-contrib components`: receptor `otlp`, exportadores `file` y `debug`.
+- **[hecho, local]** Con receptor `otlp.protocols.http.endpoint` y exportador `file.path`, un `POST /v1/traces` y un `POST /v1/metrics` en OTLP JSON respondieron 200 `{"partialSuccess":{}}` y produjeron dos líneas JSON (`resourceSpans`, `resourceMetrics`). RSS 217 MB.
+- Codificación OTLP/HTTP JSON: especificación OTLP (https://opentelemetry.io/docs/specs/otlp/), con `traceId` y `spanId` en hex y enteros de 64 bits como string.
+
+## 5. Supabase (referencia de comportamiento)
+
+Las páginas de documentación no publican revisión; se citan con fecha de consulta.
+
+- https://supabase.com/docs/guides/functions/limits (28 nov 2026): memoria máxima 256 MB; reloj de pared 150 s (Free) y 400 s (pagos), durante el cual un worker atiende varias peticiones o tareas en segundo plano; CPU 2 s por worker sin contar E/S asíncrona; idle timeout de petición 150 s con 504.
+- https://supabase.com/docs/guides/functions/status-codes (28 nov 2026): 401 JWT inválido o ausente; 500 `WORKER_ERROR`; 503 `BOOT_ERROR`; 504 sin respuesta a tiempo; **546** `WORKER_RESOURCE_LIMIT` (antes `WORKER_LIMIT`) por memoria, CPU o concurrencia; cabecera `sb-error-code`.
+- supabase/edge-runtime, commit `279f91658eef8f7fbe96065a8b2bdec9959ff6cc`: main runtime y user runtimes, licencia MIT.
+- Vacante "Software Engineer - Functions (Compute)": https://api.ashbyhq.com/posting-api/job-board/supabase (`publishedAt` 2026-05-13, consultada el 28 nov 2026), resumida en la investigación de la idea.
+
+## 6. MCP
+
+- Especificación Model Context Protocol, revisión `2026-07-28` (`LATEST_PROTOCOL_VERSION` en `schema/2026-07-28/schema.ts`), commit `2bbace557bbf2cb5d03d6f9b48905415cd7607b0` de https://github.com/modelcontextprotocol/modelcontextprotocol.
+- Cambios que afectan al ejemplo (`docs/specification/2026-07-28/changelog.mdx`): sin `initialize` ni sesiones; `server/discover` obligatorio; versión y capacidades del cliente en `_meta` de cada petición; todo resultado lleva `resultType`; `tools/list` con `ttlMs` y `cacheScope`; cabeceras `MCP-Protocol-Version` y `Mcp-Method` en cada POST (`basic/transports/streamable-http.mdx`).
+
+## 7. Inferencia local
+
+- llama.cpp del sistema: `llama-server` versión `1.0.0-dev (build 12359, commit b1b770d90d)`. Banderas confirmadas con `--help`: `-m/--model`, `--host`, `--port`, `-c/--ctx-size`, `-t/--threads`, `-n/--n-predict`, `-s/--seed`, `--temp`. Expone `/health` y `/v1/chat/completions`.
+- Modelo: https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF revisión `09816acd5d99df7be770d85ea30822623dab342c`, archivo `SmolLM2-135M-Instruct-Q8_0.gguf`, 144811360 bytes, sha256 `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`.
+- **[hecho, local]** Con `-c 512 -t 2`, `temperature 0`, `seed 42` y `max_tokens 8` respondió "Hello! How can I help you today" (8 tokens); RSS 196 MB.
+
+## 8. Herramientas de la máquina
+
+**[hecho, local]** `--version` el 28 nov 2026: rustc 1.98.1 (`48a229ceaefd4985c50990b14116b6d856af0985`), cargo 1.98.1, Python 3.14.10 (sin pip), PostgreSQL 18.7 (`initdb`, `pg_ctl`, `psql`), GNU Make 4.4.1, gcc 16.2.1, git 2.56.1, curl 8.23.0, e2fsprogs 1.47.4, cpio, iproute2 (`ip`), util-linux `unshare`. Ausentes: deno, firecracker (se descarga), otelcol (se descarga), oha, wrk, k6, websocat, supabase CLI, pip.
+
+- `/dev/kvm` es `crw-rw-rw- root kvm`; `/dev/net/tun` existe pero crear un TAP exige `CAP_NET_ADMIN`.
+- `kernel.unprivileged_userns_clone = 1`: `unshare -rn` crea una red aislada con solo `lo` (curl a crates.io falla con código 6) y `/dev/kvm` sigue accesible dentro.
+- cgroup v2 con `cpu memory pids` delegados al slice del usuario; el diseño no los usa.
+- Memoria: 14 GiB visibles, ~6 GiB disponibles con la carga habitual de la máquina.
+
+## 9. CI
+
+- `actions/checkout` v7.0.1, commit `3d3c42e5aac5ba805825da76410c181273ba90b1`.
+
+## 10. Huecos que siguen abiertos
+
+- Cómo aplica Supabase el límite de CPU, cómo recicla sus workers y sus cifras de cold start: sin fuente primaria pública.
+- Aislamiento y límites de Deno Deploy, workerd, Vercel Edge y Fastly Compute: no se investigaron; no cambian ningún criterio.
+- Proceso de entrevista y compensación de la vacante: no publicados.

@@ -1,0 +1,34 @@
+# Limitaciones de chispa
+
+Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite estos límites.
+
+## Alcance
+
+- Todo corre en una sola máquina local (Arch Linux, x86-64, 16 GB). No hay distribución global, enrutamiento a la región más cercana ni operación a escala real.
+- Solo x86-64: el kernel invitado, Firecracker y el V8 precompilado son de esa arquitectura.
+- No se compara contra Supabase ni contra otro runtime: los criterios comprueban el comportamiento de chispa directamente.
+
+## Nivel isolate
+
+- Todos los isolates comparten un proceso. El isolate es una frontera lógica: un fallo de V8 (un bug del JIT o Spectre) podría cruzarla. La frontera fuerte es el nivel microVM.
+- La redacción de secretos solo encuentra apariciones literales del valor; un secreto transformado (en base64, partido o cifrado) por la función no se detecta.
+- Con una sesión de inspector abierta, la función inspeccionada corre sin límites de CPU ni de reloj de pared.
+- `fetch`, `Request`, `Response` y `Headers` son una implementación propia de un subconjunto del estándar, no la de Deno.
+- No hay `Deno.connect`, Web Workers, `node:` modules ni importación de módulos remotos.
+
+## Nivel microVM
+
+- Sin jailer: Firecracker corre como el usuario, con su filtro seccomp pero sin chroot ni cgroups propios.
+- Sin red en la microVM (sin TAP): las funciones del nivel microVM no pueden hacer `fetch` saliente; todo entra y sale por vsock.
+- Si `/dev/kvm` no está disponible, los criterios de este nivel salen con 77 y no demuestran nada en esa máquina.
+
+## Integraciones
+
+- Auth, Storage y Realtime son equivalentes locales mínimos, no los servicios de Supabase: JWT HS256 con secreto compartido, un subconjunto de la API de Storage sobre archivos y difusión por WebSocket sin el protocolo Phoenix ni cambios de Postgres.
+- Postgres es el PostgreSQL 18 del sistema, sin pooler ni RLS configurado.
+- La inferencia de IA la hace un llama-server local con un modelo de 135M parámetros; la función solo la orquesta.
+
+## Pruebas
+
+- Los tiempos (arranque en frío, streaming, despliegue) se miden en esta máquina, con su carga del momento; no son cifras de producción.
+- El CI solo corre los tests de Rust; los scripts de aceptación necesitan Postgres, el colector, llama-server y KVM, y corren en local.
