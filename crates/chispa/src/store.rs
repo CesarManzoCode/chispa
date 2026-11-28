@@ -1,6 +1,10 @@
 //! Version store on disk (vault/CONTRACT.md §7 and §14): every deploy is an
 //! immutable directory `versions/<n>/`, `current` holds the live number, and
 //! each function has an atomic pointer to its live version.
+//!
+//! A version counts its invocations in flight. Once replaced it admits no
+//! more, and when its count reaches zero it is drained: its isolates are
+//! destroyed (vault/CONTRACT.md §7).
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -8,6 +12,7 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
 
 use arc_swap::ArcSwap;
@@ -27,6 +32,14 @@ pub struct Version {
     pub entrypoint: String,
     pub env: HashMap<String, String>,
     pub limits: Limits,
+    drain: Mutex<Drain>,
+}
+
+/// Invocations in flight of a version and whether it was replaced.
+#[derive(Debug, Default)]
+struct Drain {
+    in_flight: usize,
+    replaced: bool,
 }
 
 /// `(project, function, version)`: the triple an isolate is bound to.
@@ -35,6 +48,38 @@ pub type VersionKey = (String, String, u64);
 impl Version {
     pub fn key(&self) -> VersionKey {
         (self.project.clone(), self.function.clone(), self.number)
+    }
+
+    /// Admits one invocation; false once the version was replaced.
+    pub fn enter(&self) -> bool {
+        let mut drain = self.drain.lock().unwrap();
+        if drain.replaced {
+            return false;
+        }
+        drain.in_flight += 1;
+        true
+    }
+
+    /// Ends one admitted invocation; true if it was the last one of a
+    /// replaced version, which is drained from now on.
+    pub fn leave(&self) -> bool {
+        let mut drain = self.drain.lock().unwrap();
+        drain.in_flight -= 1;
+        drain.replaced && drain.in_flight == 0
+    }
+
+    /// Replaced, with nothing in flight: its isolates must not be kept.
+    pub fn drained(&self) -> bool {
+        let drain = self.drain.lock().unwrap();
+        drain.replaced && drain.in_flight == 0
+    }
+
+    /// Marks the version as replaced; true if nothing is in flight, so it
+    /// is drained already.
+    fn retire(&self) -> bool {
+        let mut drain = self.drain.lock().unwrap();
+        drain.replaced = true;
+        drain.in_flight == 0
     }
 }
 
@@ -111,13 +156,15 @@ impl Store {
     }
 
     /// Writes `files` as version `n+1` of `project/function`, makes it the
-    /// live version and returns `n+1`.
+    /// live version and returns `n+1`, plus the version it replaced if that
+    /// one had nothing in flight and is drained already. Deploys run one at
+    /// a time, so the numbers of a function are consecutive.
     pub async fn deploy(
         &self,
         project: &str,
         function: &str,
         files: BTreeMap<String, String>,
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, Option<Arc<Version>>), String> {
         check_name("project", project)?;
         check_name("function", function)?;
         for path in files.keys() {
@@ -144,21 +191,24 @@ impl Store {
         let number = write_version(&dir, &files).map_err(|e| format!("write version: {e}"))?;
         let version = load_version(project, function, number, &dir)
             .map_err(|e| format!("load version {number}: {e}"))?;
-        self.install(version);
-        Ok(number)
+        let drained = self.install(version).filter(|old| old.retire());
+        Ok((number, drained))
     }
 
-    fn install(&self, version: Version) {
+    /// Makes `version` the live one of its function and returns the one it
+    /// replaced, if any.
+    fn install(&self, version: Version) -> Option<Arc<Version>> {
         let key = (version.project.clone(), version.function.clone());
         let mut functions = self.functions.write().unwrap();
         match functions.get(&key) {
-            Some(function) => function.current.store(Arc::new(version)),
+            Some(function) => Some(function.current.swap(Arc::new(version))),
             None => {
                 let function = Function {
                     current: ArcSwap::from_pointee(version),
                     permits: Arc::new(Semaphore::new(self.max_isolates)),
                 };
                 functions.insert(key, Arc::new(function));
+                None
             }
         }
     }
@@ -214,6 +264,7 @@ fn load_version(project: &str, function: &str, number: u64, dir: &Path) -> io::R
         entrypoint: manifest.entrypoint,
         env: manifest.env,
         limits: manifest.limits,
+        drain: Mutex::default(),
     })
 }
 

@@ -312,6 +312,10 @@ Razón: `chispa secrets set NAME=VALUE...` nombra solo algunos secretos, así qu
 Decisión: `pool.max_idle_total` cuenta los isolates ligados libres de todo el proceso con un contador compartido; el worker cuya devolución pasa el tope desaloja sus propios libres, del menos usado recientemente al más. El desalojo por RSS (`/proc/self/statm`) lo hace cada worker sobre sus ligados libres, tras cada devolución y en un barrido periódico (cada `min(idle_ttl_ms, 1000)` ms) que también aplica la caducidad. Los isolates en blanco no cuentan para el tope ni se desalojan por RSS, y tras `POST /_chispa/v1/pool/recycle` se reponen en segundo plano (k1-05).
 Razón: los isolates no salen de su worker (§3), así que ningún worker puede destruir los de otro; un contador compartido mantiene el tope global sin mensajes entre workers. El pool en blanco es de tamaño fijo y pequeño (`blank_per_worker` por worker) y se repondría enseguida, así que desalojarlo solo cambiaría memoria por creaciones.
 
+**D25. Admisión y drenado de una versión reemplazada.**
+Decisión: una petición queda admitida cuando su versión, leída del `ArcSwap`, suma una invocación en curso; una versión ya reemplazada no admite más y la petición vuelve a leer el puntero, así que recibe la nueva. La versión vieja queda drenada cuando, reemplazada, su cuenta llega a cero (en el despliegue mismo si no tenía nada en curso): cada worker destruye sus isolates libres de esa versión y uno que se libere después tampoco vuelve al pool. Los despliegues de todo el proceso se serializan con un solo candado, que basta para que los números de una función sean consecutivos (k1-06).
+Razón: sin rechazar la admisión tras el reemplazo, una petición que leyó el puntero justo antes del cambio podría sumarse a una versión ya drenada y ligar un isolate que nadie destruiría; la petición sigue capturando una sola versión y la usa hasta terminar.
+
 ## 17. Contradicciones resueltas
 
 - La idea habla de "límites por proceso con cgroups v2 o red TAP que requieran sudo"; el diseño no usa ninguno (D02, D06), así que ese criterio se cumple con `privileges.py`, que comprueba que ningún criterio los necesita.

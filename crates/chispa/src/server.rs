@@ -37,7 +37,9 @@ use crate::isolate::InvokeRequest;
 use crate::redact::JsonlLog;
 use crate::redact::Redactor;
 use crate::secrets::Secrets;
+use crate::store::Function;
 use crate::store::Store;
+use crate::store::Version;
 use crate::store::check_name;
 use crate::worker::Workers;
 
@@ -158,8 +160,10 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
         set_header(&mut response, "x-chispa-invocation-id", &invocation_id);
         return response;
     };
-    // The version is captured on admission and kept until the end.
-    let version = target.current.load_full();
+    // The version is captured on admission and kept until the end, even if
+    // another one is deployed meanwhile.
+    let admitted = admit(state, &target);
+    let version = admitted.version.clone();
 
     let (parts, body) = request.into_parts();
     let host = parts
@@ -263,6 +267,33 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
     response
 }
 
+/// An invocation in flight on its version; dropping it ends the invocation
+/// and drains the version if it was the last one of a replaced version.
+struct Admitted<'a> {
+    state: &'a State,
+    version: Arc<Version>,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        if self.version.leave() {
+            self.state.workers.drain(&self.version.key());
+        }
+    }
+}
+
+/// Captures the live version of `function`. A version replaced between the
+/// load and the admission admits nothing more, so the load is retried and
+/// gets the newer one.
+fn admit<'a>(state: &'a State, function: &Function) -> Admitted<'a> {
+    loop {
+        let version = function.current.load_full();
+        if version.enter() {
+            return Admitted { state, version };
+        }
+    }
+}
+
 fn set_header(response: &mut Response<Body>, name: &'static str, value: &str) {
     if let Ok(value) = HeaderValue::from_str(value) {
         response.headers_mut().insert(name, value);
@@ -294,7 +325,13 @@ async fn serve_admin(state: &State, request: Request<Incoming>) -> Response<Body
                 Err(e) => return admin_error(StatusCode::BAD_REQUEST, &e.to_string()),
             };
             match state.store.deploy(project, function, deploy.files).await {
-                Ok(version) => json_response(StatusCode::OK, json!({ "version": version })),
+                // The new version is live already: later requests get it.
+                Ok((version, drained)) => {
+                    if let Some(old) = drained {
+                        state.workers.drain(&old.key());
+                    }
+                    json_response(StatusCode::OK, json!({ "version": version }))
+                }
                 Err(message) => admin_error(StatusCode::BAD_REQUEST, &message),
             }
         }

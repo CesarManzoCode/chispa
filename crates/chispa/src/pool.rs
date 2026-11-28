@@ -110,6 +110,13 @@ impl<T> WarmPool<T> {
         before - self.len
     }
 
+    /// Drops the items of version `key` and returns how many.
+    pub fn remove(&mut self, key: &VersionKey) -> usize {
+        let removed = self.free.remove(key).map_or(0, |idle| idle.len());
+        self.sync();
+        removed
+    }
+
     /// Free items per version.
     pub fn counts(&self) -> HashMap<VersionKey, usize> {
         self.free

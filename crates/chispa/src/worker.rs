@@ -21,6 +21,10 @@
 //! destroyed (vault/CONTRACT.md §5). Its `console` output goes to
 //! `console.jsonl` through the redacting log.
 //!
+//! A drained version (src/store.rs) has its free isolates destroyed in every
+//! worker, and an isolate of it that becomes free is destroyed too
+//! (vault/CONTRACT.md §7).
+//!
 //! The wall-clock timer of each invocation runs on the caller's runtime, not
 //! on the worker's, because a worker running JS cannot fire its own timers
 //! (vault/CONTRACT.md D21).
@@ -96,6 +100,8 @@ enum Message {
         project: Option<String>,
         reply: oneshot::Sender<usize>,
     },
+    /// Destroy the free isolates of a drained version.
+    Drain(VersionKey),
 }
 
 /// Free isolates per version, as seen by the router.
@@ -178,6 +184,14 @@ impl Workers {
             total += destroyed.await.unwrap_or(0);
         }
         total
+    }
+
+    /// Destroys the free isolates of the drained version `key` in every
+    /// worker. Each worker handles it after the messages sent before it.
+    pub fn drain(&self, key: &VersionKey) {
+        for worker in &self.workers {
+            let _ = worker.jobs.send(Message::Drain(key.clone()));
+        }
     }
 
     /// Runs `request` on `version` and waits for its outcome, at most its
@@ -287,6 +301,10 @@ fn run(mut jobs: mpsc::UnboundedReceiver<Message>, idle: IdleCounts, shared: Arc
                     publish_idle(&pools);
                     let _ = reply.send(destroyed);
                     refill(&pools);
+                }
+                Message::Drain(key) => {
+                    pools.warm.borrow_mut().remove(&key);
+                    publish_idle(&pools);
                 }
             }
         }
@@ -411,10 +429,14 @@ async fn handle(job: Job, pools: Rc<Pools>) {
         cpu_ms: meter.cpu_ms(),
         memory_bytes: meter.peak_heap_bytes(),
     };
-    // Never reused after an error or a termination, nor once the secrets
-    // of its project changed.
+    // Never reused after an error or a termination, once the secrets of
+    // its project changed or once its version is drained.
     let current = shared.secrets.get(&version.project).generation;
-    if enabled && outcome.result.is_ok() && current == secrets.generation {
+    if enabled
+        && outcome.result.is_ok()
+        && current == secrets.generation
+        && !version.drained()
+    {
         pools
             .warm
             .borrow_mut()
