@@ -62,11 +62,11 @@ Todos los campos son opcionales menos `entrypoint`. `tier` es `isolate` o `micro
 | CPU | 2000 ms | vigilante (§3) | `546`, `x-chispa-error: cpu_time_exceeded` |
 | Reloj de pared | 150000 ms | temporizador tokio por invocación; al vencer, `terminate_execution` si hay JS corriendo y destrucción del isolate | `504`, `x-chispa-error: wall_clock_exceeded` |
 
-Otros errores: excepción no capturada → `500` `function_error`; falla al cargar el módulo → `503` `boot_error`; función inexistente → `404` `function_not_found`; JWT inválido, ausente o caducado con `verify_jwt` → `401` `invalid_jwt`. El cuerpo de error es siempre JSON `{"error":"<código>"}` con el mismo código que la cabecera.
+Otros errores (los del nivel microVM están en §13): excepción no capturada → `500` `function_error`; falla al cargar el módulo → `503` `boot_error`; función inexistente → `404` `function_not_found`; JWT inválido, ausente o caducado con `verify_jwt` → `401` `invalid_jwt`. El cuerpo de error es siempre JSON `{"error":"<código>"}` con el mismo código que la cabecera.
 
 Si el límite llega con la respuesta ya empezada (stream o WebSocket), la conexión se cierra sin completar el cuerpo y el resultado queda registrado con su código. **Tras cualquier terminación el isolate se destruye**; nunca vuelve al pool.
 
-Resultado (`outcome`) de cada invocación: `ok`, `function_error`, `boot_error`, `cpu_time_exceeded`, `memory_limit_exceeded`, `wall_clock_exceeded`, `invalid_jwt`.
+Resultado (`outcome`) de cada invocación: `ok`, `function_error`, `boot_error`, `cpu_time_exceeded`, `memory_limit_exceeded`, `wall_clock_exceeded`, `invalid_jwt`, `microvm_unavailable`, `microvm_crashed`.
 
 ## 5. Aislamiento, variables y secretos
 
@@ -79,7 +79,7 @@ Resultado (`outcome`) de cada invocación: `ok`, `function_error`, `boot_error`,
 ## 6. Snapshot y pool tibio
 
 - **Snapshot:** solo el runtime base (deno_webidl, deno_web y el bootstrap JS de chispa), creado en `build.rs` con `deno_core::snapshot::create_snapshot` y guardado como `CHISPA_SNAPSHOT.bin` en `OUT_DIR`. Nunca se snapshotea código de usuario. [hecho] en esta máquina un `JsRuntime` desde snapshot se creó en 1.3 ms contra 6.4 ms sin snapshot (deno_core 0.413.0 sin extensiones, release).
-- **Pool en blanco:** cada worker mantiene `pool.blank_per_worker` (2) isolates creados desde el snapshot y todavía sin ligar; se reponen en segundo plano.
+- **Pool en blanco:** cada worker mantiene `pool.blank_per_worker` (2) isolates creados desde el snapshot y todavía sin ligar; se reponen en segundo plano. Se crean con el límite de heap por defecto (256 MiB), que V8 fija al crear el isolate y no se puede cambiar después; una función con otro `memory_mb` no usa el pool en blanco: su isolate se crea desde el snapshot al ligarlo, con su propio límite.
 - **Pool tibio ligado:** tras una invocación correcta, el isolate vuelve libre a su versión (el estado de módulo de esa misma función persiste, como en Supabase). Caduca a los `pool.idle_ttl_ms` (60000).
 - **Desalojo:** LRU cuando hay más de `pool.max_idle_total` (64) isolates libres, o cuando el RSS del proceso supera `pool.rss_high_water_mb` (2048).
 - `POST /_chispa/v1/pool/recycle` destruye todos los isolates libres (ligados y en blanco) y responde `{"destroyed": n}`.
@@ -157,12 +157,13 @@ Un binario `chispa` (clap 4):
 ## 13. Nivel microVM
 
 - **Firecracker v1.18.0** (binario oficial x86_64) y kernel invitado **vmlinux-6.18.62** de los artefactos de CI de Firecracker, ambos descargados por `scripts/fetch-deps.sh` con sha256 fijado a `.cache/deps/`.
-- **Rootfs:** imagen ext4 creada sin privilegios con `mkfs.ext4 -d <dir> -E root_owner=0:0`, con el binario `chispa` como `/sbin/init` y sus bibliotecas dinámicas (de `ldd`). Unidad raíz de solo lectura; `/tmp` es tmpfs. [hecho] esta forma de rootfs arrancó en esta máquina sin sudo.
+- **Rootfs:** imagen ext4 creada sin privilegios con `mkfs.ext4 -d <dir> -E root_owner=0:0`, con el binario `chispa` como `/sbin/init`, sus bibliotecas dinámicas (de `ldd`) y los directorios vacíos `/dev`, `/proc`, `/sys` y `/tmp` (sin `/dev` el kernel no monta devtmpfs). Unidad raíz de solo lectura; `/tmp` es tmpfs. [hecho] esta forma de rootfs arrancó en esta máquina sin sudo.
 - **Agente invitado:** `chispa guest` monta `/proc`, `/dev` y `/tmp`, levanta el nivel isolate con un solo worker y escucha HTTP sobre vsock (puerto 5000). La función, su `env` y sus secretos llegan por vsock después del arranque o del restore.
 - **Transporte:** vsock híbrido de Firecracker: el host conecta al socket Unix `uds_path`, envía `CONNECT 5000\n`, lee `OK <puerto>\n` y habla HTTP/1.1. **Sin TAP ni red** en la microVM. [hecho] vsock y arranque probados sin sudo.
 - **Snapshot y restore:** tras el primer arranque y antes de cargar ninguna función, el host pausa la VM (`PATCH /vm {"state":"Paused"}`) y crea un snapshot `Full` (`PUT /snapshot/create`). Las VMs siguientes se restauran con `PUT /snapshot/load` (`mem_backend` tipo `File`, `resume_vm: true`, `vsock_override` con un `uds_path` nuevo). [hecho] restore en 10 ms en esta máquina con una VM de 128 MiB.
 - **Recursos:** 1 vCPU y 256 MiB por microVM, máximo 3 a la vez; dentro, el heap de la función tiene el límite de su `function.json` acotado a 128 MiB.
-- **Enrutamiento:** una función con `tier: "microvm"` se atiende reenviando la petición por vsock a su VM. Mismo contrato, mismos códigos de error y las mismas cabeceras `x-chispa-*`.
+- **Enrutamiento:** una función con `tier: "microvm"` se atiende reenviando la petición por vsock a su VM (una VM por versión de función). Mismo contrato, mismos códigos de error y las mismas cabeceras `x-chispa-*`. Además: sin configuración `microvm` o sin `/dev/kvm` → `503` `microvm_unavailable`; si la VM muere durante la invocación → `502` `microvm_crashed`, la VM se descarta y la siguiente petición restaura otra.
+- **Eventos:** `<data>/microvm/events.jsonl` con `{"ts","vm","pid","event","ms"}`, `event` ∈ `boot`, `snapshot_created`, `restored`, `stopped`, `crashed`. `POST /_chispa/v1/microvm/recycle` detiene todas las VMs (la siguiente petición restaura desde snapshot) y responde `{"stopped": n}`.
 - **Sin jailer:** el jailer necesita root (chroot, mknod, cgroups); Firecracker corre con su filtro seccomp por defecto.
 - **Permisos:** si `/dev/kvm` no existe o no es legible y escribible por el usuario, los criterios del nivel microVM salen con 77. Ningún criterio necesita sudo, cgroups delegados ni TAP.
 
@@ -208,8 +209,8 @@ Un binario `chispa` (clap 4):
 | `inspector.py` | Un cliente CDP conecta, pone un breakpoint y recibe `Debugger.paused` | `cdp.jsonl` (mensajes crudos recibidos) |
 | `microvm_parity.py` | Misma respuesta en isolate y en microVM; restore desde snapshot responde | `result.json`: `{"isolate","microvm","restored"}`; 77 sin KVM |
 | `microvm_memory.py` | Exceso de memoria en una VM no afecta host ni otras VMs | `result.json`, `pids.json`; 77 sin KVM |
-| `privileges.py` | Ningún criterio exige sudo, cgroups ni TAP | `result.json`: archivos revisados y coincidencias |
-| `suite.py` | Todo el conjunto corre sin red externa bajo el tope de RSS | `rss.json`: `{"netns","cap_bytes","peak_bytes","samples": [...],"scripts": {nombre: código}}`. Corre todos los scripts dentro de `unshare -rn` (con `lo` arriba) y muestrea cada 100 ms la suma del RSS de su árbol de procesos. Tope: 3 GiB |
+| `privileges.py` | Ningún criterio exige sudo, cgroups ni TAP | `result.json`: archivos revisados y coincidencias. Busca `sudo`, `TUNSETIFF`, `ip tuntap`, `ip link add` y `/sys/fs/cgroup` en el texto de `acceptance/`, `scripts/` y `crates/`, comentarios incluidos: esas cadenas no se escriben ahí |
+| `suite.py` | Todo el conjunto corre sin red externa bajo el tope de RSS | `rss.json`: `{"netns","cap_bytes","peak_bytes","samples": [...],"scripts": {nombre: código}}`. Corre todos los scripts dentro de `unshare -rn` (con `lo` arriba) y, dentro, de un segundo `unshare --user --map-user=<uid> --map-group=<gid>` para no ser root (Postgres no arranca como root); muestrea cada 100 ms la suma del RSS de su árbol de procesos. Tope: 3 GiB |
 
 ## 16. Decisiones cerradas
 
@@ -228,7 +229,7 @@ Decisión: deno_core 0.413.0 (V8 150.4.0 vía deno_v8 0.5.0) con deno_webidl 0.2
 Razón: [hecho] compilado y ejecutado en esta máquina: el vigilante cortó `while(true){}` a 199 ms de CPU, el corte por heap a 32 MiB dejó el proceso vivo y `cancel_terminate_execution` reutilizó el isolate; deno_fetch arrastraría deno_fs, deno_io, deno_tls y deno_permissions sin aportar control sobre el streaming ni la contabilidad de CPU.
 
 **D04. Snapshots, tamaño del pool y desalojo.**
-Decisión: snapshot solo del runtime base en `build.rs`; 2 isolates en blanco por worker; isolates ligados libres hasta 60 s; máximo 64 libres; desalojo LRU y por RSS > 2048 MiB (§6).
+Decisión: snapshot solo del runtime base en `build.rs`; 2 isolates en blanco por worker, con el heap por defecto (las funciones con otro `memory_mb` crean el suyo desde el snapshot); isolates ligados libres hasta 60 s; máximo 64 libres; desalojo LRU y por RSS > 2048 MiB (§6).
 Razón: snapshotear código de usuario capturaría estado y secretos; el snapshot base ya da la mejora medida (1.3 ms contra 6.4 ms) y 8 isolates en blanco cuestan poco en 16 GB.
 
 **D05. Despliegue en caliente, versionado y drenado.**
@@ -261,7 +262,7 @@ Razón: todo lo demás depende del núcleo de isolates, y el nivel microVM reuti
 
 **D12. Herramientas de prueba y de carga.**
 Decisión: `cargo test` para los tests junto al código; scripts de aceptación en Python estándar con hilos para la carga (8 clientes) y un cliente WebSocket propio; `unshare -rn` para probar sin red.
-Razón: oha, wrk, k6 y websocat no están instalados y no hay pip; [hecho] `unshare -rn` funciona sin privilegios y deja `/dev/kvm` accesible.
+Razón: oha, wrk, k6 y websocat no están instalados y no hay pip; [hecho] `unshare -rn` más un `unshare --user` anidado funciona sin privilegios, deja `/dev/kvm` accesible y en él arrancaron Postgres y una microVM Firecracker.
 
 **D13. Modelo de inferencia local.**
 Decisión: SmolLM2-135M-Instruct Q8_0 (GGUF de bartowski, revisión `09816acd5d99df7be770d85ea30822623dab342c`, sha256 `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`) servido por el llama-server del sistema.

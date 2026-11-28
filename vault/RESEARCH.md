@@ -92,7 +92,7 @@ Las páginas de documentación no publican revisión; se citan con fecha de cons
 **[hecho, local]** `--version` el 28 nov 2026: rustc 1.98.1 (`48a229ceaefd4985c50990b14116b6d856af0985`), cargo 1.98.1, Python 3.14.10 (sin pip), PostgreSQL 18.7 (`initdb`, `pg_ctl`, `psql`), GNU Make 4.4.1, gcc 16.2.1, git 2.56.1, curl 8.23.0, e2fsprogs 1.47.4, cpio, iproute2 (`ip`), util-linux `unshare`. Ausentes: deno, firecracker (se descarga), otelcol (se descarga), oha, wrk, k6, websocat, supabase CLI, pip.
 
 - `/dev/kvm` es `crw-rw-rw- root kvm`; `/dev/net/tun` existe pero crear un TAP exige `CAP_NET_ADMIN`.
-- `kernel.unprivileged_userns_clone = 1`: `unshare -rn` crea una red aislada con solo `lo` (curl a crates.io falla con código 6) y `/dev/kvm` sigue accesible dentro.
+- `kernel.unprivileged_userns_clone = 1`: `unshare -rn` crea una red aislada con solo `lo` (curl a crates.io falla con código 6) y `/dev/kvm` sigue accesible dentro. Dentro, el usuario es root y `initdb` se niega a correr; con un segundo `unshare --user --map-user=1000 --map-group=1000` anidado el usuario vuelve a ser 1000, y ahí arrancaron Postgres 18.7 por socket Unix y una microVM Firecracker (ext4 sin `/dev` dio `devtmpfs: error mounting -2`).
 - cgroup v2 con `cpu memory pids` delegados al slice del usuario; el diseño no los usa.
 - Memoria: 14 GiB visibles, ~6 GiB disponibles con la carga habitual de la máquina.
 
