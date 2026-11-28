@@ -43,14 +43,14 @@ Una función es un directorio con `function.json` y su código JS o TS. La API e
 }
 ```
 
-Todos los campos son opcionales menos `entrypoint`. `tier` es `isolate` o `microvm`. `schedule` es `null` o `{ "interval_ms": <n≥100> }`. Los valores por defecto de `limits` son los de Supabase (§4).
+Todos los campos son opcionales menos `entrypoint`. `tier` es `isolate` o `microvm`. `schedule` es `null` o `{ "interval_ms": <n≥100> }`. Los valores por defecto de `limits` son los de Supabase (§4); `memory_mb` es al menos 32 y `cpu_ms` y `wall_ms` al menos 1 (D22).
 
 ## 3. Arquitectura del nivel isolate
 
 - **Un proceso** `chispa serve`. Un runtime tokio multihilo atiende el HTTP público y el admin (hyper 1.x).
 - **W hilos worker** (por defecto 4, `workers` en la configuración). Cada worker tiene un runtime tokio `current_thread` y es dueño de sus `JsRuntime` de deno_core. Un isolate nace, vive y muere en su worker: nunca cambia de hilo.
 - **Un isolate atiende una invocación a la vez.** La invocación dura hasta que la respuesta termina (incluido el stream o el WebSocket) y las promesas de `waitUntil` se resuelven. Varias invocaciones concurrentes de una función usan varios isolates, hasta `max_isolates_per_function` (8); el resto espera en cola.
-- **Despacho.** El router elige el worker que tenga un isolate tibio libre de esa versión; si no hay, el worker con menos invocaciones activas.
+- **Despacho.** El router elige el worker con menos invocaciones activas y, entre los empatados, uno que tenga un isolate tibio libre de esa versión (D20).
 - **Vigilante.** Un hilo del proceso revisa cada 5 ms el reloj de CPU de cada worker (`pthread_getcpuclockid` + `clock_gettime`) y llama a `IsolateHandle::terminate_execution` cuando la invocación activa excede su CPU.
 - **Contabilidad de CPU.** El worker acumula, por invocación, el delta de `CLOCK_THREAD_CPUTIME_ID` alrededor de cada poll del event loop de ese isolate. Como un worker solo ejecuta un isolate a la vez dentro de un poll, el delta es atribuible. La espera de E/S no cuenta.
 
@@ -291,6 +291,18 @@ Razón: el propósito es evidencia abierta y gratuita; MIT es la licencia de den
 **D19. Evidencia de cada K.**
 Decisión: los checkers escriben el resultado medido de cada criterio; ningún mini sprint afirma resultados.
 Razón: los mini sprints no ejecutan pruebas, así que solo el checker puede decir qué se midió.
+
+**D20. Despacho por carga antes que por isolate tibio.**
+Decisión: el router elige el worker con menos invocaciones activas y solo desempata por isolate tibio libre (k1-03).
+Razón: un worker ejecuta un solo isolate a la vez dentro de un poll; si el router prefiriera siempre el isolate tibio, una función sana cuyo isolate libre vive en el worker de una función que gira en CPU esperaría hasta el corte, y `cpu_limit.py` exige que siga respondiendo durante el corte. El costo es algún arranque en frío más bajo carga.
+
+**D21. El temporizador de reloj de pared corre en el runtime del servidor.**
+Decisión: el temporizador tokio de cada invocación vive en el runtime multihilo que atiende HTTP, no en el `current_thread` del worker; al vencer marca `wall_clock_exceeded`, llama a `terminate_execution` sobre el isolate y responde 504 sin esperar al worker, que destruye el isolate en cuanto recupera el control (k1-03).
+Razón: mientras un isolate ejecuta JS su worker no atiende sus propios temporizadores, así que un temporizador en el worker no podría cortar JS en ejecución cuando `wall_ms` < `cpu_ms`.
+
+**D22. Heap mínimo de 32 MiB.**
+Decisión: un despliegue con `limits.memory_mb` < 32 se rechaza (k1-03).
+Razón: si el heap no alcanza para crear el isolate desde el snapshot, V8 se queda sin memoria antes de que exista el callback de heap y aborta el proceso [hipótesis]; 32 MiB es el límite con el que se midió una creación y un corte sin caída (`vault/RESEARCH.md` §1); no se midieron límites menores.
 
 ## 17. Contradicciones resueltas
 

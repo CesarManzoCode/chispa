@@ -5,6 +5,8 @@ use chispa::isolate::InvokeError;
 use chispa::isolate::InvokeRequest;
 use chispa::isolate::Isolate;
 
+const MEMORY_MB: u64 = 256;
+
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -14,7 +16,7 @@ fn fixture(name: &str) -> PathBuf {
 #[tokio::test]
 async fn serves_json_with_env_and_hides_internals() {
     for use_snapshot in [true, false] {
-        let mut isolate = Isolate::new(use_snapshot);
+        let mut isolate = Isolate::new(use_snapshot, MEMORY_MB);
         let env = HashMap::from([("X".to_string(), "hola".to_string())]);
         isolate
             .bind(&fixture("env_json"), "index.ts", env)
@@ -45,7 +47,7 @@ async fn serves_json_with_env_and_hides_internals() {
 
 #[tokio::test]
 async fn module_without_serve_is_boot_error() {
-    let mut isolate = Isolate::new(true);
+    let mut isolate = Isolate::new(true, MEMORY_MB);
     let err = isolate
         .bind(&fixture("no_serve"), "index.ts", HashMap::new())
         .await
@@ -56,7 +58,7 @@ async fn module_without_serve_is_boot_error() {
 
 #[tokio::test]
 async fn import_outside_function_dir_fails() {
-    let mut isolate = Isolate::new(true);
+    let mut isolate = Isolate::new(true, MEMORY_MB);
     let err = isolate
         .bind(&fixture("escape/inner"), "index.ts", HashMap::new())
         .await

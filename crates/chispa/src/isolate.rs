@@ -10,6 +10,9 @@
 //! when dropping it, that it is the current one. So an `Isolate` exits its
 //! V8 isolate right after creating it, enters it only around each poll of
 //! its own work, and enters it again just before being dropped.
+//!
+//! Its heap limit is fixed when it is created; CPU, peak heap and
+//! termination are tracked by its `Meter` (see src/limits.rs).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -17,6 +20,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -32,6 +36,8 @@ use serde::Serialize;
 use crate::extension;
 use crate::extension::FunctionEnv;
 use crate::extension::ServeState;
+use crate::limits::Limit;
+use crate::limits::Meter;
 use crate::loader::FunctionLoader;
 
 /// Base snapshot built by `build.rs`: deno_webidl, deno_web and the chispa
@@ -68,6 +74,8 @@ pub enum InvokeError {
     /// The handler threw, rejected or returned something that is not a
     /// `Response`.
     Function(String),
+    /// A limit terminated the isolate.
+    Limit(Limit),
 }
 
 impl InvokeError {
@@ -76,6 +84,7 @@ impl InvokeError {
         match self {
             InvokeError::Boot(_) => "boot_error",
             InvokeError::Function(_) => "function_error",
+            InvokeError::Limit(limit) => limit.code(),
         }
     }
 }
@@ -86,6 +95,7 @@ impl fmt::Display for InvokeError {
             InvokeError::Boot(message) | InvokeError::Function(message) => {
                 write!(f, "{}: {message}", self.outcome())
             }
+            InvokeError::Limit(limit) => f.write_str(limit.code()),
         }
     }
 }
@@ -112,12 +122,15 @@ pub struct Isolate {
     loader: Rc<FunctionLoader>,
     handler: Option<v8::Global<v8::Function>>,
     raw: v8::UnsafeRawIsolatePtr,
+    meter: Arc<Meter>,
 }
 
-/// Runs a future with the V8 isolate entered during each of its polls.
+/// Runs a future with the V8 isolate entered during each of its polls, and
+/// accounts the CPU time and heap of each poll to the isolate's meter.
 struct Entered<F> {
     raw: v8::UnsafeRawIsolatePtr,
-    inner: Pin<Box<F>>,
+    meter: Arc<Meter>,
+    inner: Option<Pin<Box<F>>>,
 }
 
 impl<F: Future> Future for Entered<F> {
@@ -126,12 +139,27 @@ impl<F: Future> Future for Entered<F> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: `raw` points to the isolate owned by the `Isolate` that the
         // inner future borrows, so it outlives this poll.
-        let raw = self.raw;
-        let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&raw) };
+        let mut raw = self.raw;
+        let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw) };
         unsafe { isolate.enter() };
-        let result = self.inner.as_mut().poll(cx);
+        let meter = self.meter.clone();
+        let inner = self.inner.as_mut().expect("inner future is present until drop");
+        let result = meter.account(|| inner.as_mut().poll(cx));
+        meter.record_heap(isolate.get_heap_statistics().used_heap_size());
         unsafe { isolate.exit() };
         result
+    }
+}
+
+impl<F> Drop for Entered<F> {
+    fn drop(&mut self) {
+        // An unfinished future (cut by a limit) still holds V8 handles.
+        if let Some(inner) = self.inner.take() {
+            let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&self.raw) };
+            unsafe { isolate.enter() };
+            drop(inner);
+            unsafe { isolate.exit() };
+        }
     }
 }
 
@@ -144,9 +172,10 @@ impl Drop for Isolate {
 }
 
 impl Isolate {
-    /// Creates an unbound isolate, from the base snapshot or, without it, by
-    /// evaluating the extensions from scratch.
-    pub fn new(use_snapshot: bool) -> Isolate {
+    /// Creates an unbound isolate with a heap of at most `memory_mb` MiB,
+    /// from the base snapshot or, without it, by evaluating the extensions
+    /// from scratch.
+    pub fn new(use_snapshot: bool, memory_mb: u64) -> Isolate {
         let loader = Rc::new(FunctionLoader::default());
         let (startup_snapshot, residual_js, residual_esm): (_, &'static [_], &'static [_]) =
             if use_snapshot {
@@ -154,7 +183,12 @@ impl Isolate {
             } else {
                 (None, &[], &[])
             };
+        let heap_max = memory_mb
+            .checked_mul(1 << 20)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .unwrap_or(usize::MAX);
         let mut runtime = JsRuntime::new(RuntimeOptions {
+            create_params: Some(v8::CreateParams::default().heap_limits(0, heap_max)),
             module_loader: Some(loader.clone()),
             extensions: extension::extensions(),
             startup_snapshot,
@@ -167,6 +201,15 @@ impl Isolate {
         runtime
             .execute_script("ext:chispa/finalize.js", "globalThis.__chispaFinalize();")
             .expect("chispa bootstrap finalize");
+        let meter = Arc::new(Meter::new(runtime.v8_isolate().thread_safe_handle()));
+        // Near the heap limit V8 would abort the whole process: terminate
+        // the isolate instead and give it room (twice the current limit) to
+        // unwind.
+        let heap_meter = meter.clone();
+        runtime.add_near_heap_limit_callback(move |current, _initial| {
+            heap_meter.terminate(Limit::Memory);
+            current.saturating_mul(2)
+        });
         let raw = unsafe { runtime.v8_isolate().as_raw_isolate_ptr() };
         unsafe { runtime.v8_isolate().exit() };
         Isolate {
@@ -174,16 +217,13 @@ impl Isolate {
             loader,
             handler: None,
             raw,
+            meter,
         }
     }
 
-    /// Bytes of V8 heap in use right now.
-    pub fn used_heap_bytes(&mut self) -> usize {
-        let isolate = self.runtime.v8_isolate();
-        unsafe { isolate.enter() };
-        let used = isolate.get_heap_statistics().used_heap_size();
-        unsafe { isolate.exit() };
-        used
+    /// Usage and termination state of this isolate.
+    pub fn meter(&self) -> Arc<Meter> {
+        self.meter.clone()
     }
 
     /// Binds the isolate to a function version: its directory, entrypoint
@@ -196,8 +236,9 @@ impl Isolate {
         env: HashMap<String, String>,
     ) -> Result<(), InvokeError> {
         let raw = self.raw;
-        let inner = Box::pin(self.bind_entered(dir, entrypoint, env));
-        Entered { raw, inner }.await
+        let meter = self.meter.clone();
+        let inner = Some(Box::pin(self.bind_entered(dir, entrypoint, env)));
+        Entered { raw, meter, inner }.await
     }
 
     async fn bind_entered(
@@ -246,8 +287,9 @@ impl Isolate {
     /// response.
     pub async fn invoke(&mut self, request: InvokeRequest) -> Result<InvokeResponse, InvokeError> {
         let raw = self.raw;
-        let inner = Box::pin(self.invoke_entered(request));
-        Entered { raw, inner }.await
+        let meter = self.meter.clone();
+        let inner = Some(Box::pin(self.invoke_entered(request)));
+        Entered { raw, meter, inner }.await
     }
 
     async fn invoke_entered(

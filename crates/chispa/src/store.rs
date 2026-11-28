@@ -14,6 +14,8 @@ use arc_swap::ArcSwap;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
+use crate::limits::Limits;
+
 /// One immutable deployed version of a function.
 #[derive(Debug)]
 pub struct Version {
@@ -24,6 +26,7 @@ pub struct Version {
     pub dir: PathBuf,
     pub entrypoint: String,
     pub env: HashMap<String, String>,
+    pub limits: Limits,
 }
 
 /// `(project, function, version)`: the triple an isolate is bound to.
@@ -41,6 +44,8 @@ struct Manifest {
     entrypoint: String,
     #[serde(default)]
     env: HashMap<String, String>,
+    #[serde(default)]
+    limits: Limits,
 }
 
 /// A deployed function: its live version and the permits that cap how many
@@ -124,6 +129,7 @@ impl Store {
         let manifest: Manifest =
             serde_json::from_str(manifest).map_err(|e| format!("function.json: {e}"))?;
         check_path(&manifest.entrypoint).map_err(|e| format!("entrypoint: {e}"))?;
+        manifest.limits.check()?;
         if !files.contains_key(&manifest.entrypoint) {
             return Err(format!("entrypoint {:?} is missing", manifest.entrypoint));
         }
@@ -207,6 +213,7 @@ fn load_version(project: &str, function: &str, number: u64, dir: &Path) -> io::R
         dir: version_dir,
         entrypoint: manifest.entrypoint,
         env: manifest.env,
+        limits: manifest.limits,
     })
 }
 

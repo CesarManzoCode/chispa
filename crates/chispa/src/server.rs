@@ -203,9 +203,13 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
             (response, "ok")
         }
         Err(error) => {
-            let status = match error {
+            // The response is complete before it is sent, so a limit always
+            // arrives before any header.
+            let status = match &error {
                 InvokeError::Boot(_) => StatusCode::SERVICE_UNAVAILABLE,
                 InvokeError::Function(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                InvokeError::Limit(limit) => StatusCode::from_u16(limit.status())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             };
             eprintln!(
                 "chispa: {}/{} v{} {invocation_id}: {error}",
@@ -230,7 +234,7 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
         "status": response.status().as_u16(),
         "outcome": outcome_name,
         "duration_ms": (duration_ms * 1000.0).round() / 1000.0,
-        "cpu_ms": 0,
+        "cpu_ms": (outcome.cpu_ms * 1000.0).round() / 1000.0,
         "memory_bytes": outcome.memory_bytes,
     });
     let mut invocations = state.invocations.lock().unwrap();

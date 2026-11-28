@@ -1,0 +1,4 @@
+{
+  "entrypoint": "index.js",
+  "limits": { "wall_ms": 1500 }
+}

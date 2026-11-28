@@ -96,6 +96,29 @@ def http_request(url, method="GET", body=None, headers=None, timeout=30):
         conn.close()
 
 
+def timed_request(server, fn, path, timeout=30):
+    """GETs `path` and returns the `requests.jsonl` row of the limit scripts:
+    `{"fn","t_send","t_recv","status","error","body"}`, with client
+    `time.time()` stamps and `error` taken from `x-chispa-error`. A failed
+    connection has `status` null and the exception as `body`."""
+    t_send = time.time()
+    try:
+        response = server.request("GET", path, timeout=timeout)
+        status = response.status
+        error = response.headers.get("x-chispa-error")
+        body = response.text()
+    except (OSError, http.client.HTTPException) as exc:
+        status, error, body = None, None, f"{type(exc).__name__}: {exc}"
+    return {
+        "fn": fn,
+        "t_send": t_send,
+        "t_recv": time.time(),
+        "status": status,
+        "error": error,
+        "body": body,
+    }
+
+
 class Server:
     """A `chispa serve` process with its own ports, config and data dir.
 
@@ -186,6 +209,12 @@ class Server:
         if self._stderr is not None:
             self._stderr.close()
             self._stderr = None
+
+    def popen_pid(self):
+        """PID of the `Popen`, or None if the process is no longer running."""
+        if self.process is None or self.process.poll() is not None:
+            return None
+        return self.process.pid
 
     def url(self, path):
         return f"http://{self.public}{path}"
