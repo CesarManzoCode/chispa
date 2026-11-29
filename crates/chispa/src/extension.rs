@@ -1,29 +1,59 @@
 //! The `chispa` deno_core extension: the ops behind `Deno.serve`,
-//! `Deno.env.get` and `console`, the bootstrap JS, and the extension list shared by the
-//! snapshot built in `build.rs` and every runtime created from it.
+//! `Deno.env.get`, `console`, streamed response bodies and `Chispa.tmp`, the
+//! bootstrap JS, and the extension list shared by the snapshot built in
+//! `build.rs` and every runtime created from it.
 //!
 //! `build.rs` includes this file with `#[path]`, so it may only depend on
 //! crates that are also build-dependencies.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use deno_core::Extension;
+use deno_core::JsBuffer;
 use deno_core::OpState;
 use deno_core::op2;
 use deno_core::v8;
+use deno_error::JsErrorBox;
 
 /// Environment visible to `Deno.env.get`, handed over by the host when the
 /// isolate is bound to a function.
 #[derive(Default)]
 pub struct FunctionEnv(pub HashMap<String, String>);
 
-/// Handler registered by `Deno.serve`, plus how many times it was called.
+/// Handler registered by `Deno.serve`, plus how many times it was called,
+/// and the bootstrap function that ends an invocation after its response:
+/// it pumps a streamed body and waits for the `EdgeRuntime.waitUntil`
+/// promises.
 #[derive(Default)]
 pub struct ServeState {
     pub handler: Option<v8::Global<v8::Function>>,
+    pub finish: Option<v8::Global<v8::Function>>,
     pub calls: u32,
 }
+
+/// Where the chunks of a streamed response body go: called with each chunk
+/// and with `None` once the body ends, it resolves to false when nobody
+/// reads them any more. The isolate installs one per invocation; dropping it
+/// without the end mark aborts the body.
+pub struct BodySink(pub Box<BodyFn>);
+
+/// Callback behind [`BodySink`].
+pub type BodyFn = dyn Fn(Option<Vec<u8>>) -> Pin<Box<dyn Future<Output = bool>>>;
+
+/// Directory behind the virtual `/tmp/` of a bound isolate,
+/// `<data>/tmp/<isolate-id>/`, created on the first write.
+pub struct TmpDir(pub PathBuf);
+
+/// Bytes that `Chispa.tmp` may hold per isolate.
+pub const TMP_QUOTA_BYTES: u64 = 64 << 20;
 
 /// Where `console` output goes: called with the level (`debug`, `log`,
 /// `info`, `warn` or `error`) and the message. The worker installs one per
@@ -37,11 +67,16 @@ pub type ConsoleFn = dyn Fn(&str, &str);
 pub const RESERVED_ENV_PREFIX: &str = "CHISPA_";
 
 #[op2]
-fn op_chispa_serve(state: &mut OpState, #[scoped] handler: v8::Global<v8::Function>) {
+fn op_chispa_serve(
+    state: &mut OpState,
+    #[scoped] handler: v8::Global<v8::Function>,
+    #[scoped] finish: v8::Global<v8::Function>,
+) {
     let serve = state.borrow_mut::<ServeState>();
     serve.calls += 1;
     if serve.handler.is_none() {
         serve.handler = Some(handler);
+        serve.finish = Some(finish);
     }
 }
 
@@ -63,10 +98,119 @@ fn op_chispa_console(state: &mut OpState, #[string] level: String, #[string] mes
     }
 }
 
+/// Writes one chunk of the streamed body, waiting while the previous one is
+/// still unsent; false once the client is gone.
+#[op2]
+async fn op_chispa_stream_write(state: Rc<RefCell<OpState>>, #[buffer] chunk: JsBuffer) -> bool {
+    let write = state
+        .borrow()
+        .try_borrow::<BodySink>()
+        .map(|sink| (sink.0)(Some(chunk.to_vec())));
+    match write {
+        Some(write) => write.await,
+        None => false,
+    }
+}
+
+/// Ends the streamed body: the response gets its final chunk.
+#[op2]
+async fn op_chispa_stream_end(state: Rc<RefCell<OpState>>) {
+    let sink = state.borrow_mut().try_take::<BodySink>();
+    if let Some(sink) = sink {
+        (sink.0)(None).await;
+    }
+}
+
+/// Aborts the streamed body: the connection closes without the final chunk.
+#[op2(fast)]
+fn op_chispa_stream_abort(state: &mut OpState) {
+    state.try_take::<BodySink>();
+}
+
+/// Host path of a virtual `/tmp/` path. Anything outside `/tmp/`, or with
+/// an empty, `.` or `..` segment, is a `TypeError`.
+fn tmp_path(state: &OpState, path: &str) -> Result<PathBuf, JsErrorBox> {
+    let invalid = || JsErrorBox::type_error(format!("Chispa.tmp: path outside /tmp/: {path:?}"));
+    let relative = path.strip_prefix("/tmp/").ok_or_else(invalid)?;
+    let valid = relative
+        .split('/')
+        .all(|segment| !matches!(segment, "" | "." | "..") && !segment.contains('\0'));
+    if !valid {
+        return Err(invalid());
+    }
+    let root = state
+        .try_borrow::<TmpDir>()
+        .ok_or_else(|| JsErrorBox::generic("Chispa.tmp is only available in a bound isolate"))?;
+    Ok(root.0.join(relative))
+}
+
+fn tmp_error(path: &str, error: io::Error) -> JsErrorBox {
+    JsErrorBox::generic(format!("Chispa.tmp: {path}: {error}"))
+}
+
+/// Bytes of every file under `dir`; 0 if it does not exist yet.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dir_bytes(&entry.path()),
+            _ => entry.metadata().map_or(0, |m| m.len()),
+        })
+        .sum()
+}
+
+#[op2]
+fn op_chispa_tmp_write(
+    state: &mut OpState,
+    #[string] path: String,
+    #[string] text: String,
+) -> Result<(), JsErrorBox> {
+    let file = tmp_path(state, &path)?;
+    let root = &state.borrow::<TmpDir>().0;
+    let replaced = std::fs::metadata(&file).map_or(0, |m| m.len());
+    let used = dir_bytes(root).saturating_sub(replaced) + text.len() as u64;
+    if used > TMP_QUOTA_BYTES {
+        return Err(JsErrorBox::generic(format!(
+            "Chispa.tmp: quota of {} MiB exceeded",
+            TMP_QUOTA_BYTES >> 20
+        )));
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| tmp_error(&path, e))?;
+    }
+    std::fs::write(&file, text).map_err(|e| tmp_error(&path, e))
+}
+
+#[op2]
+#[string]
+fn op_chispa_tmp_read(state: &mut OpState, #[string] path: String) -> Result<String, JsErrorBox> {
+    let file = tmp_path(state, &path)?;
+    std::fs::read_to_string(file).map_err(|e| tmp_error(&path, e))
+}
+
+#[op2]
+fn op_chispa_tmp_remove(state: &mut OpState, #[string] path: String) -> Result<(), JsErrorBox> {
+    let file = tmp_path(state, &path)?;
+    std::fs::remove_file(file).map_err(|e| tmp_error(&path, e))
+}
+
 deno_core::extension!(
     chispa,
     deps = [deno_webidl, deno_web],
-    ops = [op_chispa_serve, op_chispa_env_get, op_chispa_console],
+    ops = [
+        op_chispa_serve,
+        op_chispa_env_get,
+        op_chispa_console,
+        op_chispa_stream_write,
+        op_chispa_stream_end,
+        op_chispa_stream_abort,
+        op_chispa_tmp_write,
+        op_chispa_tmp_read,
+        op_chispa_tmp_remove,
+    ],
     esm_entry_point = "ext:chispa/bootstrap.js",
     esm = [dir "src/js", "bootstrap.js"],
     state = |state| {

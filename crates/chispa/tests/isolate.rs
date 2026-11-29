@@ -7,6 +7,10 @@ use chispa::isolate::Isolate;
 
 const MEMORY_MB: u64 = 256;
 
+fn tmp_dir(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -19,7 +23,7 @@ async fn serves_json_with_env_and_hides_internals() {
         let mut isolate = Isolate::new(use_snapshot, MEMORY_MB);
         let env = HashMap::from([("X".to_string(), "hola".to_string())]);
         isolate
-            .bind(&fixture("env_json"), "index.ts", env)
+            .bind(&fixture("env_json"), "index.ts", env, tmp_dir("isolate-env"))
             .await
             .unwrap();
         let response = isolate
@@ -49,7 +53,7 @@ async fn serves_json_with_env_and_hides_internals() {
 async fn module_without_serve_is_boot_error() {
     let mut isolate = Isolate::new(true, MEMORY_MB);
     let err = isolate
-        .bind(&fixture("no_serve"), "index.ts", HashMap::new())
+        .bind(&fixture("no_serve"), "index.ts", HashMap::new(), tmp_dir("isolate-boot"))
         .await
         .unwrap_err();
     assert!(matches!(err, InvokeError::Boot(_)), "{err}");
@@ -60,7 +64,7 @@ async fn module_without_serve_is_boot_error() {
 async fn import_outside_function_dir_fails() {
     let mut isolate = Isolate::new(true, MEMORY_MB);
     let err = isolate
-        .bind(&fixture("escape/inner"), "index.ts", HashMap::new())
+        .bind(&fixture("escape/inner"), "index.ts", HashMap::new(), tmp_dir("isolate-escape"))
         .await
         .unwrap_err();
     assert!(matches!(err, InvokeError::Boot(_)), "{err}");

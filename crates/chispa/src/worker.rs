@@ -25,14 +25,25 @@
 //! worker, and an isolate of it that becomes free is destroyed too
 //! (vault/CONTRACT.md §7).
 //!
+//! An invocation hands its response to the caller as soon as the handler
+//! returns it, and lasts until its streamed body is sent and its
+//! `EdgeRuntime.waitUntil` promises settle; until then its isolate stays
+//! busy and its CPU limit applies (vault/CONTRACT.md §3 and §8).
+//!
 //! The wall-clock timer of each invocation runs on the caller's runtime, not
 //! on the worker's, because a worker running JS cannot fire its own timers
-//! (vault/CONTRACT.md D21).
+//! (vault/CONTRACT.md D21). It covers the whole invocation, stream and
+//! background tasks included.
+//!
+//! Each bound isolate gets `<data>/tmp/<isolate-id>/` for `Chispa.tmp`.
 
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -64,13 +75,24 @@ use crate::server::rfc3339;
 use crate::store::Version;
 use crate::store::VersionKey;
 
-/// Result of one invocation.
+/// Result of one invocation, once it has ended.
 pub struct Outcome {
-    pub result: Result<InvokeResponse, InvokeError>,
+    pub result: Result<(), InvokeError>,
     /// CPU time of the isolate during the invocation.
     pub cpu_ms: f64,
     /// Largest V8 heap in use during the invocation.
     pub memory_bytes: usize,
+}
+
+/// An invocation in flight.
+pub struct Invocation {
+    /// The handler's response, as soon as it returns it; `None` if the
+    /// invocation ended without one, and then `outcome` says why.
+    pub response: Option<InvokeResponse>,
+    /// Resolves when the invocation ends: after its streamed body and its
+    /// background tasks, or when its wall clock runs out. It must be awaited
+    /// for the worker to count the invocation as finished.
+    pub outcome: Pin<Box<dyn Future<Output = Outcome> + Send>>,
 }
 
 struct Job {
@@ -78,6 +100,9 @@ struct Job {
     invocation_id: String,
     request: InvokeRequest,
     control: Arc<Mutex<Control>>,
+    /// Gets the response once the handler returns it; dropped unsent if the
+    /// invocation fails first.
+    head: oneshot::Sender<InvokeResponse>,
     reply: oneshot::Sender<Outcome>,
 }
 
@@ -115,11 +140,13 @@ struct Shared {
     idle_total: Arc<AtomicUsize>,
     secrets: Arc<Secrets>,
     console: Arc<JsonlLog>,
+    /// `<data>/tmp/`, parent of every isolate's `Chispa.tmp` directory.
+    tmp_root: PathBuf,
 }
 
 struct Worker {
     jobs: mpsc::UnboundedSender<Message>,
-    active: AtomicUsize,
+    active: Arc<AtomicUsize>,
     idle: IdleCounts,
 }
 
@@ -133,13 +160,15 @@ pub struct Workers {
 impl Workers {
     /// Starts `count` worker threads whose isolates are created from the
     /// base snapshot if `use_snapshot` and pooled as `pool` says, see the
-    /// project `secrets` and write their `console` output to `console`.
+    /// project `secrets`, write their `console` output to `console` and keep
+    /// their `Chispa.tmp` files under `tmp_root`.
     pub fn start(
         count: usize,
         use_snapshot: bool,
         pool: PoolConfig,
         secrets: Arc<Secrets>,
         console: Arc<JsonlLog>,
+        tmp_root: PathBuf,
     ) -> Workers {
         let shared = Arc::new(Shared {
             use_snapshot,
@@ -147,6 +176,7 @@ impl Workers {
             idle_total: Arc::default(),
             secrets,
             console,
+            tmp_root,
         });
         let workers = (0..count)
             .map(|index| {
@@ -160,7 +190,7 @@ impl Workers {
                     .expect("spawn worker thread");
                 Worker {
                     jobs,
-                    active: AtomicUsize::new(0),
+                    active: Arc::default(),
                     idle,
                 }
             })
@@ -200,14 +230,15 @@ impl Workers {
         }
     }
 
-    /// Runs `request` on `version` and waits for its outcome, at most its
-    /// `wall_ms`.
+    /// Runs `request` on `version` and waits for its response, at most its
+    /// `wall_ms`; the rest of the invocation, within the same `wall_ms`, is
+    /// the returned `outcome`.
     pub async fn invoke(
         &self,
         version: Arc<Version>,
         invocation_id: String,
         request: InvokeRequest,
-    ) -> Outcome {
+    ) -> Invocation {
         let key = version.key();
         let dispatch = self.dispatch.lock().unwrap();
         let worker = self
@@ -220,29 +251,39 @@ impl Workers {
             .expect("at least one worker");
         worker.active.fetch_add(1, Ordering::Relaxed);
         drop(dispatch);
-        let wall = Duration::from_millis(version.limits.wall_ms);
+        let active = worker.active.clone();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(version.limits.wall_ms);
         let control = Arc::new(Mutex::new(Control::default()));
+        let (head, response) = oneshot::channel();
         let (reply, outcome) = oneshot::channel();
         let job = Job {
             version,
             invocation_id,
             request,
             control: control.clone(),
+            head,
             reply,
         };
-        let outcome = match worker.jobs.send(Message::Invoke(job)) {
-            Ok(()) => match tokio::time::timeout(wall, outcome).await {
+        // A worker that stopped drops the job, and with it both senders.
+        let _ = worker.jobs.send(Message::Invoke(job));
+        let response = tokio::time::timeout_at(deadline, response)
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let outcome = Box::pin(async move {
+            let outcome = match tokio::time::timeout_at(deadline, outcome).await {
                 Ok(outcome) => outcome.ok(),
                 Err(_) => Some(expire(&control)),
-            },
-            Err(_) => None,
-        };
-        worker.active.fetch_sub(1, Ordering::Relaxed);
-        outcome.unwrap_or_else(|| Outcome {
-            result: Err(InvokeError::Function("worker stopped".into())),
-            cpu_ms: 0.0,
-            memory_bytes: 0,
-        })
+            };
+            active.fetch_sub(1, Ordering::Relaxed);
+            outcome.unwrap_or_else(|| Outcome {
+                result: Err(InvokeError::Function("worker stopped".into())),
+                cpu_ms: 0.0,
+                memory_bytes: 0,
+            })
+        });
+        Invocation { response, outcome }
     }
 }
 
@@ -370,6 +411,7 @@ async fn handle(job: Job, pools: Rc<Pools>) {
         invocation_id,
         request,
         control,
+        head,
         reply,
     } = job;
     let shared = pools.shared.clone();
@@ -413,13 +455,19 @@ async fn handle(job: Job, pools: Rc<Pools>) {
         }
     }
 
-    // Booting a new isolate counts towards the invocation's limits.
+    // Booting a new isolate counts towards the invocation's limits, and so
+    // do the streamed body and the background tasks after the response.
     let work = async {
         if !bound {
             let env = bind_env(&version.env, &secrets.values);
-            isolate.bind(&version.dir, &version.entrypoint, env).await?;
+            let tmp = shared.tmp_root.join(uuid::Uuid::new_v4().to_string());
+            isolate
+                .bind(&version.dir, &version.entrypoint, env, tmp)
+                .await?;
         }
-        isolate.invoke(request).await
+        let response = isolate.invoke(request).await?;
+        let _ = head.send(response);
+        isolate.finish().await
     };
     let result = tokio::select! {
         biased;

@@ -1,6 +1,11 @@
 //! One V8 isolate (a deno_core `JsRuntime`): created from the base snapshot
 //! or from scratch, bound once to a function version, and invoked with a
-//! request to get the handler's response.
+//! request to get the handler's response. `finish` then ends the
+//! invocation: it sends a streamed body chunk by chunk and waits for the
+//! `EdgeRuntime.waitUntil` promises (vault/CONTRACT.md §8).
+//!
+//! A bound isolate has its own `Chispa.tmp` directory, removed when the
+//! isolate is dropped.
 //!
 //! An isolate must be created inside a tokio runtime: creating a `JsRuntime`
 //! outside one aborts the process (vault/RESEARCH.md §1).
@@ -18,6 +23,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -32,11 +38,14 @@ use deno_core::serde_v8;
 use deno_core::v8;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 use crate::extension;
+use crate::extension::BodySink;
 use crate::extension::ConsoleSink;
 use crate::extension::FunctionEnv;
 use crate::extension::ServeState;
+use crate::extension::TmpDir;
 use crate::limits::Limit;
 use crate::limits::Meter;
 use crate::loader::FunctionLoader;
@@ -58,12 +67,18 @@ pub struct InvokeRequest {
     pub body: Vec<u8>,
 }
 
-/// Complete response returned by the function.
-#[derive(Debug, Clone)]
+/// Chunks of a streamed body, then `None` once it ends. The channel closing
+/// without that mark means the body was cut.
+pub type BodyChunks = mpsc::Receiver<Option<Vec<u8>>>;
+
+/// Response returned by the function: its whole `body`, or, if its body is
+/// a `ReadableStream`, an empty `body` and the `stream` that `finish` feeds.
+#[derive(Debug)]
 pub struct InvokeResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub stream: Option<BodyChunks>,
 }
 
 /// Why an isolate could not boot or answer.
@@ -115,13 +130,17 @@ struct RawRequest {
 struct RawResponse {
     status: u16,
     headers: Vec<(String, String)>,
-    body: serde_v8::JsBuffer,
+    body: Option<serde_v8::JsBuffer>,
+    streaming: bool,
 }
 
 pub struct Isolate {
     runtime: JsRuntime,
     loader: Rc<FunctionLoader>,
     handler: Option<v8::Global<v8::Function>>,
+    finish: Option<v8::Global<v8::Function>>,
+    /// Host directory of `Chispa.tmp`, once bound.
+    tmp: Option<PathBuf>,
     raw: v8::UnsafeRawIsolatePtr,
     meter: Arc<Meter>,
 }
@@ -169,6 +188,9 @@ impl<F> Drop for Entered<F> {
 
 impl Drop for Isolate {
     fn drop(&mut self) {
+        if let Some(tmp) = &self.tmp {
+            let _ = std::fs::remove_dir_all(tmp);
+        }
         // `OwnedIsolate::drop` requires it to be the current isolate and
         // exits it.
         unsafe { self.runtime.v8_isolate().enter() };
@@ -220,6 +242,8 @@ impl Isolate {
             runtime,
             loader,
             handler: None,
+            finish: None,
+            tmp: None,
             raw,
             meter,
         }
@@ -235,18 +259,20 @@ impl Isolate {
         self.runtime.op_state().borrow_mut().put(sink);
     }
 
-    /// Binds the isolate to a function version: its directory, entrypoint
-    /// and the environment visible to `Deno.env.get`. Loads and evaluates the
-    /// entrypoint, which must call `Deno.serve` exactly once.
+    /// Binds the isolate to a function version: its directory, entrypoint,
+    /// the environment visible to `Deno.env.get` and the directory behind
+    /// `Chispa.tmp`, which must be its own and is removed with it. Loads and
+    /// evaluates the entrypoint, which must call `Deno.serve` exactly once.
     pub async fn bind(
         &mut self,
         dir: &Path,
         entrypoint: &str,
         env: HashMap<String, String>,
+        tmp: PathBuf,
     ) -> Result<(), InvokeError> {
         let raw = self.raw;
         let meter = self.meter.clone();
-        let inner = Some(Box::pin(self.bind_entered(dir, entrypoint, env)));
+        let inner = Some(Box::pin(self.bind_entered(dir, entrypoint, env, tmp)));
         Entered { raw, meter, inner }.await
     }
 
@@ -255,6 +281,7 @@ impl Isolate {
         dir: &Path,
         entrypoint: &str,
         env: HashMap<String, String>,
+        tmp: PathBuf,
     ) -> Result<(), InvokeError> {
         let boot = |e: &dyn fmt::Display| InvokeError::Boot(e.to_string());
         if self.handler.is_some() {
@@ -267,6 +294,8 @@ impl Isolate {
             .map_err(|()| boot(&format!("invalid entrypoint {entrypoint:?}")))?;
         self.loader.bind(root);
         self.runtime.op_state().borrow_mut().put(FunctionEnv(env));
+        self.runtime.op_state().borrow_mut().put(TmpDir(tmp.clone()));
+        self.tmp = Some(tmp);
 
         let id = self
             .runtime
@@ -286,14 +315,15 @@ impl Isolate {
             0 => Err(boot(&"the module did not call Deno.serve")),
             1 => {
                 self.handler = serve.handler.take();
+                self.finish = serve.finish.take();
                 Ok(())
             }
             _ => Err(boot(&"Deno.serve was called more than once")),
         }
     }
 
-    /// Calls the handler registered by `Deno.serve` and returns its complete
-    /// response.
+    /// Calls the handler registered by `Deno.serve` and returns its response,
+    /// whose streamed body, if any, only flows during `finish`.
     pub async fn invoke(&mut self, request: InvokeRequest) -> Result<InvokeResponse, InvokeError> {
         let raw = self.raw;
         let meter = self.meter.clone();
@@ -323,6 +353,15 @@ impl Isolate {
             v8::Global::new(scope, value)
         };
 
+        // One chunk in flight: the stream waits while the host has not sent
+        // the previous one.
+        let (chunks, stream) = mpsc::channel(1);
+        let sink = BodySink(Box::new(move |chunk| {
+            let chunks = chunks.clone();
+            Box::pin(async move { chunks.send(chunk).await.is_ok() })
+        }));
+        self.runtime.op_state().borrow_mut().put(sink);
+
         let call = self.runtime.call_with_args(&handler, &[arg]);
         let result = self
             .runtime
@@ -330,13 +369,47 @@ impl Isolate {
             .await
             .map_err(|e| function(&e))?;
 
-        deno_core::scope!(scope, self.runtime);
-        let value = v8::Local::new(scope, result);
-        let raw: RawResponse = serde_v8::from_v8(scope, value).map_err(|e| function(&e))?;
+        let raw: RawResponse = {
+            deno_core::scope!(scope, self.runtime);
+            let value = v8::Local::new(scope, result);
+            serde_v8::from_v8(scope, value).map_err(|e| function(&e))?
+        };
+        let stream = if raw.streaming {
+            Some(stream)
+        } else {
+            self.runtime.op_state().borrow_mut().try_take::<BodySink>();
+            None
+        };
         Ok(InvokeResponse {
             status: raw.status,
             headers: raw.headers,
-            body: raw.body.to_vec(),
+            body: raw.body.map(|body| body.to_vec()).unwrap_or_default(),
+            stream,
         })
+    }
+
+    /// Ends the invocation after `invoke`: sends the streamed body, if any,
+    /// and waits until it and every `EdgeRuntime.waitUntil` promise settle.
+    pub async fn finish(&mut self) -> Result<(), InvokeError> {
+        let raw = self.raw;
+        let meter = self.meter.clone();
+        let inner = Some(Box::pin(self.finish_entered()));
+        Entered { raw, meter, inner }.await
+    }
+
+    async fn finish_entered(&mut self) -> Result<(), InvokeError> {
+        let finish = self
+            .finish
+            .clone()
+            .ok_or_else(|| InvokeError::Boot("isolate is not bound".into()))?;
+        let call = self.runtime.call(&finish);
+        let result = self
+            .runtime
+            .with_event_loop_promise(Box::pin(call), PollEventLoopOptions::default())
+            .await;
+        self.runtime.op_state().borrow_mut().try_take::<BodySink>();
+        result
+            .map(drop)
+            .map_err(|e| InvokeError::Function(e.to_string()))
     }
 }

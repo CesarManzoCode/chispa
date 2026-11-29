@@ -2,6 +2,12 @@
 //! and `/<project>/<function>/<rest>` to the live version of the function,
 //! and the admin API (vault/CONTRACT.md §3, §4, §5, §6, §7 and §14).
 //!
+//! A response whose body is a stream goes out with `Transfer-Encoding:
+//! chunked`, each chunk as the function writes it; if the invocation is cut
+//! with the stream open, the connection closes without the final chunk
+//! (vault/CONTRACT.md §4 and §8). Its `invocations.jsonl` line is written
+//! once the invocation ends, after the stream and the background tasks.
+//!
 //! Every log line and every error message about a function goes through
 //! the `Redactor` of src/redact.rs before it leaves the process.
 
@@ -10,17 +16,22 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Instant;
 use std::time::SystemTime;
 
 use http_body_util::BodyExt as _;
+use http_body_util::Either;
 use http_body_util::Full;
 use hyper::Method;
 use hyper::Request;
 use hyper::Response;
 use hyper::StatusCode;
 use hyper::body::Bytes;
+use hyper::body::Frame;
 use hyper::body::Incoming;
 use hyper::header::HeaderName;
 use hyper::header::HeaderValue;
@@ -32,8 +43,10 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use crate::config::Config;
+use crate::isolate::BodyChunks;
 use crate::isolate::InvokeError;
 use crate::isolate::InvokeRequest;
+use crate::isolate::InvokeResponse;
 use crate::redact::JsonlLog;
 use crate::redact::Redactor;
 use crate::secrets::Secrets;
@@ -41,9 +54,48 @@ use crate::store::Function;
 use crate::store::Store;
 use crate::store::Version;
 use crate::store::check_name;
+use crate::worker::Outcome;
 use crate::worker::Workers;
 
-type Body = Full<Bytes>;
+type Body = Either<Full<Bytes>, Streamed>;
+
+fn full(bytes: impl Into<Bytes>) -> Body {
+    Either::Left(Full::new(bytes.into()))
+}
+
+/// Body of a streamed response. hyper frames it as chunked because its size
+/// is unknown. If the chunks stop before the end mark (a limit or an error
+/// destroyed the isolate) it fails, and hyper closes the connection without
+/// the final chunk.
+struct Streamed {
+    chunks: BodyChunks,
+    ended: bool,
+}
+
+impl hyper::body::Body for Streamed {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        match self.chunks.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Some(chunk))) => Poll::Ready(Some(Ok(Frame::data(chunk.into())))),
+            Poll::Ready(Some(None)) => {
+                self.ended = true;
+                Poll::Ready(None)
+            }
+            Poll::Ready(None) => Poll::Ready(Some(Err(io::Error::other(
+                "the invocation ended before its body",
+            )))),
+        }
+    }
+}
 
 /// Addresses of a started server.
 pub struct Running {
@@ -68,6 +120,9 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
     let secrets = Arc::new(Secrets::open(data)?);
     let redactor = Arc::new(Redactor::new(secrets.clone()));
     std::fs::create_dir_all(data.join("logs"))?;
+    // `Chispa.tmp` files left by a previous process belong to no isolate.
+    let tmp_root = data.join("tmp");
+    let _ = std::fs::remove_dir_all(&tmp_root);
     let invocations = JsonlLog::open(&data.join("logs/invocations.jsonl"), redactor.clone())?;
     let console = Arc::new(JsonlLog::open(
         &data.join("logs/console.jsonl"),
@@ -87,6 +142,7 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
             config.pool.clone(),
             secrets.clone(),
             console,
+            tmp_root,
         ),
         secrets,
         redactor,
@@ -115,7 +171,7 @@ async fn accept(listener: TcpListener, state: Arc<State>, admin: bool) {
                     let response = if admin {
                         serve_admin(&state, request).await
                     } else {
-                        serve_public(&state, request).await
+                        serve_public(state, request).await
                     };
                     Ok::<_, Infallible>(response)
                 }
@@ -129,7 +185,7 @@ async fn accept(listener: TcpListener, state: Arc<State>, admin: bool) {
 }
 
 fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
-    let mut response = Response::new(Body::from(value.to_string()));
+    let mut response = Response::new(full(value.to_string()));
     *response.status_mut() = status;
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
@@ -150,7 +206,7 @@ fn error_response(status: StatusCode, code: &'static str) -> Response<Body> {
 
 // --- Public ------------------------------------------------------------------
 
-async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Body> {
+async fn serve_public(state: Arc<State>, request: Request<Incoming>) -> Response<Body> {
     let invocation_id = uuid::Uuid::new_v4().to_string();
     let mut segments = request.uri().path().trim_start_matches('/').split('/');
     let project = segments.next().unwrap_or("").to_string();
@@ -162,7 +218,7 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
     };
     // The version is captured on admission and kept until the end, even if
     // another one is deployed meanwhile.
-    let admitted = admit(state, &target);
+    let admitted = admit(&state, &target);
     let version = admitted.version.clone();
 
     let (parts, body) = request.into_parts();
@@ -192,89 +248,141 @@ async fn serve_public(state: &State, request: Request<Incoming>) -> Response<Bod
         body,
     };
 
+    let number = version.number.to_string();
     let started = Instant::now();
-    let outcome = {
-        let _permit = target.permits.clone().acquire_owned().await;
-        state
-            .workers
-            .invoke(version.clone(), invocation_id.clone(), invoke_request)
-            .await
-    };
-    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let permit = target.permits.clone().acquire_owned().await;
+    let invocation = state
+        .workers
+        .invoke(version.clone(), invocation_id.clone(), invoke_request)
+        .await;
 
-    let (mut response, outcome_name) = match outcome.result {
-        Ok(invoked) => {
-            let mut response = Response::new(Body::from(invoked.body));
-            match StatusCode::from_u16(invoked.status) {
-                Ok(status) => *response.status_mut() = status,
-                Err(_) => *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR,
-            }
-            for (name, value) in &invoked.headers {
-                // hyper frames the body itself.
-                if matches!(
-                    name.as_str(),
-                    "content-length" | "transfer-encoding" | "connection"
-                ) {
-                    continue;
-                }
-                if let (Ok(name), Ok(value)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    response.headers_mut().append(name, value);
-                }
-            }
-            (response, "ok")
+    let mut response = match invocation.response {
+        Some(invoked) => {
+            let response = function_response(invoked);
+            // The invocation goes on while the body streams and the
+            // background tasks run; it ends, and is logged, afterwards.
+            let status = response.status().as_u16();
+            let state = state.clone();
+            let invocation_id = invocation_id.clone();
+            tokio::spawn(async move {
+                let outcome = invocation.outcome.await;
+                drop(permit);
+                record(&state, &version, &invocation_id, status, started, &outcome);
+                drop(admitted);
+            });
+            response
         }
-        Err(error) => {
-            // The response is complete before it is sent, so a limit always
-            // arrives before any header.
+        None => {
+            let mut outcome = invocation.outcome.await;
+            drop(permit);
+            // Without a response, a limit always arrives before any header.
+            let error = match outcome.result {
+                Err(error) => error,
+                Ok(()) => InvokeError::Function("no response".into()),
+            };
             let status = match &error {
                 InvokeError::Boot(_) => StatusCode::SERVICE_UNAVAILABLE,
                 InvokeError::Function(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 InvokeError::Limit(limit) => StatusCode::from_u16(limit.status())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             };
+            let response = error_response(status, error.outcome());
+            outcome.result = Err(error);
+            record(
+                &state,
+                &version,
+                &invocation_id,
+                status.as_u16(),
+                started,
+                &outcome,
+            );
+            response
+        }
+    };
+    set_header(&mut response, "x-chispa-version", &number);
+    set_header(&mut response, "x-chispa-invocation-id", &invocation_id);
+    response
+}
+
+/// HTTP response of a function: its status, its headers and its whole or
+/// streamed body.
+fn function_response(invoked: InvokeResponse) -> Response<Body> {
+    let body = match invoked.stream {
+        Some(chunks) => Either::Right(Streamed {
+            chunks,
+            ended: false,
+        }),
+        None => full(invoked.body),
+    };
+    let mut response = Response::new(body);
+    match StatusCode::from_u16(invoked.status) {
+        Ok(status) => *response.status_mut() = status,
+        Err(_) => *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR,
+    }
+    for (name, value) in &invoked.headers {
+        // hyper frames the body itself.
+        if matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "connection"
+        ) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            response.headers_mut().append(name, value);
+        }
+    }
+    response
+}
+
+/// Writes the `invocations.jsonl` line of an ended invocation, and its error,
+/// redacted, to stderr.
+fn record(
+    state: &State,
+    version: &Version,
+    invocation_id: &str,
+    status: u16,
+    started: Instant,
+    outcome: &Outcome,
+) {
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let outcome_name = match &outcome.result {
+        Ok(()) => "ok",
+        Err(error) => {
             // The message may quote a secret the function threw.
             let message = state.redactor.redact(&version.project, &error.to_string());
             eprintln!(
                 "chispa: {}/{} v{} {invocation_id}: {message}",
                 version.project, version.function, version.number
             );
-            (error_response(status, error.outcome()), error.outcome())
+            error.outcome()
         }
     };
-    set_header(
-        &mut response,
-        "x-chispa-version",
-        &version.number.to_string(),
-    );
-    set_header(&mut response, "x-chispa-invocation-id", &invocation_id);
-
     let line = json!({
         "ts": rfc3339(SystemTime::now()),
         "project": version.project,
         "function": version.function,
         "version": version.number,
         "invocation_id": invocation_id,
-        "status": response.status().as_u16(),
+        "status": status,
         "outcome": outcome_name,
         "duration_ms": (duration_ms * 1000.0).round() / 1000.0,
         "cpu_ms": (outcome.cpu_ms * 1000.0).round() / 1000.0,
         "memory_bytes": outcome.memory_bytes,
     });
     state.invocations.append(&version.project, line);
-    response
 }
 
 /// An invocation in flight on its version; dropping it ends the invocation
 /// and drains the version if it was the last one of a replaced version.
-struct Admitted<'a> {
-    state: &'a State,
+struct Admitted {
+    state: Arc<State>,
     version: Arc<Version>,
 }
 
-impl Drop for Admitted<'_> {
+impl Drop for Admitted {
     fn drop(&mut self) {
         if self.version.leave() {
             self.state.workers.drain(&self.version.key());
@@ -285,11 +393,14 @@ impl Drop for Admitted<'_> {
 /// Captures the live version of `function`. A version replaced between the
 /// load and the admission admits nothing more, so the load is retried and
 /// gets the newer one.
-fn admit<'a>(state: &'a State, function: &Function) -> Admitted<'a> {
+fn admit(state: &Arc<State>, function: &Function) -> Admitted {
     loop {
         let version = function.current.load_full();
         if version.enter() {
-            return Admitted { state, version };
+            return Admitted {
+                state: state.clone(),
+                version,
+            };
         }
     }
 }
@@ -358,7 +469,7 @@ async fn serve_admin(state: &State, request: Request<Incoming>) -> Response<Body
             }
             // Free isolates still hold the old secrets.
             state.workers.recycle(Some(project)).await;
-            let mut response = Response::new(Body::default());
+            let mut response = Response::new(full(Bytes::new()));
             *response.status_mut() = StatusCode::NO_CONTENT;
             response
         }

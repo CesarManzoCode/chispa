@@ -2,7 +2,8 @@
 //
 // It loads the deno_web scripts, defines the web globals plus Headers,
 // Request and Response, and leaves `globalThis.__chispaFinalize`, which the
-// host calls on every new runtime: it installs `Deno` and `EdgeRuntime` and
+// host calls on every new runtime: it installs `Deno`, `EdgeRuntime` and
+// `Chispa` and
 // removes `Deno.core` and `__bootstrap` from the global scope. That step
 // cannot happen here because deno_core reads `Deno.core` callbacks when a
 // runtime is created from the snapshot.
@@ -14,6 +15,12 @@ import {
   op_chispa_console,
   op_chispa_env_get,
   op_chispa_serve,
+  op_chispa_stream_abort,
+  op_chispa_stream_end,
+  op_chispa_stream_write,
+  op_chispa_tmp_read,
+  op_chispa_tmp_remove,
+  op_chispa_tmp_write,
 } from "ext:core/ops";
 
 const { URL, URLSearchParams } = core.loadExtScript("ext:deno_web/00_url.js");
@@ -528,10 +535,26 @@ mixinBody(Response);
 let serveHandler = null;
 const serveInfo = Object.freeze({});
 
+/** Reader of the streamed body of the current response, until `finish`. */
+let streamReader = null;
+
+/** Pending `EdgeRuntime.waitUntil` promises; each removes itself. */
+const background = new Set();
+
+function track(promise) {
+  const settled = Promise.resolve(promise)
+    .catch((error) =>
+      console.error("EdgeRuntime.waitUntil promise rejected:", error)
+    )
+    .finally(() => background.delete(settled));
+  background.add(settled);
+}
+
 /**
  * Called by the host for each invocation with
  * `{ method, url, headers: [[name, value]], body: Uint8Array | null }`.
- * Resolves to `{ status, headers: [[name, value]], body: Uint8Array }`.
+ * Resolves to `{ status, headers: [[name, value]], body, streaming }`:
+ * `body` is a Uint8Array, or null if `streaming`, when `finish` sends it.
  */
 async function dispatch(raw) {
   const hasBody = raw.body !== null && raw.method !== "GET" &&
@@ -547,11 +570,67 @@ async function dispatch(raw) {
       "Return value from serve handler must be a response or a promise resolving to a response",
     );
   }
-  return {
+  const head = {
     status: response.status,
     headers: headerList(response.headers).map(([name, value]) => [name, value]),
-    body: await consumeBody(response),
+    body: null,
+    streaming: false,
   };
+  const state = bodies.get(response);
+  if (state.stream === null) {
+    head.body = await consumeBody(response);
+    return head;
+  }
+  if (bodyUsed(state) || isReadableStreamLocked(state.stream)) {
+    throw new TypeError("Response body is already used");
+  }
+  state.used = true;
+  streamReader = state.stream.getReader();
+  head.streaming = true;
+  return head;
+}
+
+/** Writes the streamed body chunk by chunk, as the host takes them. */
+async function pump(reader) {
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!(value instanceof Uint8Array)) {
+        throw new TypeError("Response body chunks must be Uint8Array");
+      }
+      if (value.byteLength > 0 && !(await op_chispa_stream_write(value))) {
+        // The client went away.
+        await reader.cancel();
+        return;
+      }
+    }
+    await op_chispa_stream_end();
+  } catch (error) {
+    op_chispa_stream_abort();
+    throw error;
+  }
+}
+
+/**
+ * Called by the host after the response head: sends the streamed body, if
+ * any, and resolves once it and every `waitUntil` promise have settled. A
+ * failing stream rejects.
+ */
+async function finish() {
+  const reader = streamReader;
+  streamReader = null;
+  const streamed = reader === null ? null : pump(reader);
+  if (streamed !== null) {
+    // Observed here; awaited below for its error.
+    streamed.catch(() => {});
+  }
+  while (background.size > 0) {
+    await Promise.allSettled([...background]);
+  }
+  await streamed;
 }
 
 function serve(optionsOrHandler, maybeHandler = undefined) {
@@ -568,7 +647,7 @@ function serve(optionsOrHandler, maybeHandler = undefined) {
   }
   // The host counts calls, so a second call is a boot error even if the
   // TypeError below is caught.
-  op_chispa_serve(dispatch);
+  op_chispa_serve(dispatch, finish);
   if (serveHandler !== null) {
     throw new TypeError("Deno.serve can only be called once");
   }
@@ -603,12 +682,23 @@ for (const name of ["debug", "log", "info", "warn", "error"]) {
 }
 
 const edgeRuntime = {
-  // Background tasks arrive in k2-01; until then the promise is only
-  // observed so that a rejection is logged instead of left unhandled.
+  // The invocation, and its isolate, last until the promise settles.
   waitUntil(promise) {
-    Promise.resolve(promise).catch((error) =>
-      console.error("EdgeRuntime.waitUntil promise rejected:", error)
-    );
+    track(promise);
+  },
+};
+
+// Ephemeral files under a virtual /tmp/ of the isolate; the host checks
+// the paths and the quota.
+const tmp = {
+  async writeTextFile(path, text) {
+    op_chispa_tmp_write(String(path), String(text));
+  },
+  async readTextFile(path) {
+    return op_chispa_tmp_read(String(path));
+  },
+  async remove(path) {
+    op_chispa_tmp_remove(String(path));
   },
 };
 
@@ -674,4 +764,5 @@ defineGlobal("__chispaFinalize", () => {
   delete globalThis.__bootstrap;
   defineGlobal("Deno", { serve, env });
   defineGlobal("EdgeRuntime", edgeRuntime);
+  defineGlobal("Chispa", { tmp });
 });
