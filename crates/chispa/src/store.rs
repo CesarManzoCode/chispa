@@ -34,6 +34,10 @@ pub struct Version {
     pub limits: Limits,
     /// `schedule.interval_ms` of `function.json`, if scheduled.
     pub schedule_ms: Option<u64>,
+    /// Requests need a valid JWT (src/auth.rs).
+    pub verify_jwt: bool,
+    /// `host:port` destinations that `fetch` may reach.
+    pub egress: Arc<[String]>,
     drain: Mutex<Drain>,
 }
 
@@ -95,6 +99,10 @@ struct Manifest {
     limits: Limits,
     #[serde(default)]
     schedule: Option<Schedule>,
+    #[serde(default)]
+    verify_jwt: bool,
+    #[serde(default)]
+    egress: Vec<String>,
 }
 
 /// `schedule` of `function.json`.
@@ -205,6 +213,9 @@ impl Store {
                 "schedule.interval_ms must be at least {MIN_INTERVAL_MS}"
             ));
         }
+        for entry in &manifest.egress {
+            check_egress(entry)?;
+        }
         if !files.contains_key(&manifest.entrypoint) {
             return Err(format!("entrypoint {:?} is missing", manifest.entrypoint));
         }
@@ -293,6 +304,8 @@ fn load_version(project: &str, function: &str, number: u64, dir: &Path) -> io::R
         env: manifest.env,
         limits: manifest.limits,
         schedule_ms: manifest.schedule.map(|s| s.interval_ms),
+        verify_jwt: manifest.verify_jwt,
+        egress: manifest.egress.into(),
         drain: Mutex::default(),
     })
 }
@@ -308,6 +321,22 @@ pub(crate) fn check_name(kind: &str, name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("invalid {kind} name {name:?}"))
+    }
+}
+
+/// `egress` entries: `host:port`, with a port from 1 to 65535.
+fn check_egress(entry: &str) -> Result<(), String> {
+    let valid = entry.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && !host.contains(['/', '@', ' '])
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid egress entry {entry:?}: expected host:port"
+        ))
     }
 }
 

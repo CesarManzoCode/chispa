@@ -1,8 +1,8 @@
 //! The `chispa` deno_core extension: the ops behind `Deno.serve`,
 //! `Deno.env.get`, `console`, streamed response bodies, the server side of
-//! `Deno.upgradeWebSocket` and `Chispa.tmp`, the
-//! bootstrap JS, and the extension list shared by the snapshot built in
-//! `build.rs` and every runtime created from it.
+//! `Deno.upgradeWebSocket`, `Chispa.tmp`, outbound `fetch` and
+//! `Chispa.pg.query`, the bootstrap JS, and the extension list shared by
+//! the snapshot built in `build.rs` and every runtime created from it.
 //!
 //! `build.rs` includes this file with `#[path]`, so it may only depend on
 //! crates that are also build-dependencies.
@@ -21,6 +21,7 @@ use deno_core::Extension;
 use deno_core::JsBuffer;
 use deno_core::OpState;
 use deno_core::op2;
+use deno_core::serde_json;
 use deno_core::v8;
 use deno_error::JsErrorBox;
 
@@ -106,6 +107,64 @@ pub struct ConsoleSink(pub Box<ConsoleFn>);
 
 /// Callback behind [`ConsoleSink`]: `(level, message)`.
 pub type ConsoleFn = dyn Fn(&str, &str);
+
+/// What `fetch` asks the host to send.
+pub struct FetchRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Head of a `fetch` response and the reader of its body.
+pub struct FetchResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Rc<BodyReadFn>,
+}
+
+/// Next chunk of a `fetch` response body; `None` once it ends.
+pub type BodyReadFn =
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, JsErrorBox>>>>;
+
+/// Callback behind `fetch`: rejects a destination outside `egress` with a
+/// `TypeError` before connecting.
+pub type FetchFn =
+    dyn Fn(FetchRequest) -> Pin<Box<dyn Future<Output = Result<FetchResponse, JsErrorBox>>>>;
+
+/// Callback behind `Chispa.pg.query`: `(sql, params)` to `{ rows, rowCount }`.
+pub type PgQueryFn = dyn Fn(
+    String,
+    Vec<serde_json::Value>,
+)
+    -> Pin<Box<dyn Future<Output = Result<serde_json::Value, JsErrorBox>>>>;
+
+/// Outbound I/O of a bound isolate, installed by the host with the `egress`
+/// of its version and the `DATABASE_URL` of its project. Without it `fetch`
+/// and `Chispa.pg.query` throw.
+pub struct HostIo {
+    pub fetch: Box<FetchFn>,
+    pub pg: Box<PgQueryFn>,
+}
+
+/// Bodies of the `fetch` responses of the current invocation that are still
+/// being read, by id. The isolate drops them when the invocation ends.
+#[derive(Default)]
+pub struct FetchBodies {
+    next: u32,
+    readers: HashMap<u32, Rc<BodyReadFn>>,
+}
+
+/// A [`FetchResponse`] head as JS sees it; `id` names its body.
+#[derive(deno_core::serde::Serialize)]
+#[serde(crate = "deno_core::serde", rename_all = "camelCase")]
+struct JsFetchHead {
+    id: u32,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+}
 
 /// Names with this prefix are reserved for the host and never exposed.
 pub const RESERVED_ENV_PREFIX: &str = "CHISPA_";
@@ -300,6 +359,88 @@ fn op_chispa_tmp_remove(state: &mut OpState, #[string] path: String) -> Result<(
     std::fs::remove_file(file).map_err(|e| tmp_error(&path, e))
 }
 
+#[op2]
+#[serde]
+async fn op_chispa_fetch(
+    state: Rc<RefCell<OpState>>,
+    #[string] method: String,
+    #[string] url: String,
+    #[serde] headers: Vec<(String, String)>,
+    #[buffer] body: JsBuffer,
+) -> Result<JsFetchHead, JsErrorBox> {
+    let request = FetchRequest {
+        method,
+        url,
+        headers,
+        body: body.to_vec(),
+    };
+    let send = state
+        .borrow()
+        .try_borrow::<HostIo>()
+        .map(|io| (io.fetch)(request))
+        .ok_or_else(|| JsErrorBox::type_error("fetch is only available in a bound isolate"))?;
+    let response = send.await?;
+    let mut state = state.borrow_mut();
+    let bodies = state.borrow_mut::<FetchBodies>();
+    let id = bodies.next;
+    bodies.next = bodies.next.wrapping_add(1);
+    bodies.readers.insert(id, response.body);
+    Ok(JsFetchHead {
+        id,
+        status: response.status,
+        status_text: response.status_text,
+        headers: response.headers,
+    })
+}
+
+/// Next chunk of the body of `fetch` response `id`, or null once it ended.
+#[op2]
+#[serde]
+async fn op_chispa_fetch_read(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+) -> Result<Option<deno_core::ToJsBuffer>, JsErrorBox> {
+    let reader = state
+        .borrow()
+        .borrow::<FetchBodies>()
+        .readers
+        .get(&id)
+        .cloned();
+    let Some(reader) = reader else {
+        return Ok(None);
+    };
+    let chunk = reader().await;
+    if !matches!(chunk, Ok(Some(_))) {
+        state
+            .borrow_mut()
+            .borrow_mut::<FetchBodies>()
+            .readers
+            .remove(&id);
+    }
+    Ok(chunk?.map(Into::into))
+}
+
+/// Drops the body of `fetch` response `id`, unread.
+#[op2(fast)]
+fn op_chispa_fetch_close(state: &mut OpState, id: u32) {
+    state.borrow_mut::<FetchBodies>().readers.remove(&id);
+}
+
+#[op2]
+#[serde]
+async fn op_chispa_pg_query(
+    state: Rc<RefCell<OpState>>,
+    #[string] sql: String,
+    #[serde] params: Vec<serde_json::Value>,
+) -> Result<serde_json::Value, JsErrorBox> {
+    let query = state
+        .borrow()
+        .try_borrow::<HostIo>()
+        .map(|io| (io.pg)(sql, params))
+        .ok_or_else(|| JsErrorBox::generic("Chispa.pg is only available in a bound isolate"))?;
+    query.await
+}
+
 deno_core::extension!(
     chispa,
     deps = [deno_webidl, deno_web],
@@ -317,11 +458,16 @@ deno_core::extension!(
         op_chispa_tmp_write,
         op_chispa_tmp_read,
         op_chispa_tmp_remove,
+        op_chispa_fetch,
+        op_chispa_fetch_read,
+        op_chispa_fetch_close,
+        op_chispa_pg_query,
     ],
     esm_entry_point = "ext:chispa/bootstrap.js",
     esm = [dir "src/js", "bootstrap.js"],
     state = |state| {
         state.put(ServeState::default());
+        state.put(FetchBodies::default());
     },
 );
 

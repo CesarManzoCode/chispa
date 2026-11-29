@@ -20,6 +20,10 @@
 //! (vault/CONTRACT.md §4 and §8). Its `invocations.jsonl` line is written
 //! once the invocation ends, after the stream and the background tasks.
 //!
+//! A function with `verify_jwt` only runs for a request with a valid JWT,
+//! whose claims it gets as `x-chispa-claims` (src/auth.rs); that header is
+//! always removed from client requests too.
+//!
 //! Every ended invocation is also queued for OTLP export (src/telemetry.rs)
 //! and added to the alert windows (src/alerts.rs).
 //!
@@ -70,6 +74,8 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::alerts::Alerts;
+use crate::auth;
+use crate::auth::CLAIMS_HEADER;
 use crate::config::Config;
 use crate::extension::SocketIn;
 use crate::extension::SocketOut;
@@ -334,11 +340,11 @@ async fn serve_public(state: Arc<State>, mut request: Request<Incoming>) -> Resp
         .map(str::to_string)
         .unwrap_or_else(|| state.public.to_string());
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
-    // Only the host may set the route parameters.
+    // Only the host may set the route parameters and the JWT claims.
     let mut headers: Vec<(String, String)> = parts
         .headers
         .iter()
-        .filter(|(name, _)| name.as_str() != ROUTE_PARAMS)
+        .filter(|(name, _)| name.as_str() != ROUTE_PARAMS && name.as_str() != CLAIMS_HEADER)
         .map(|(name, value)| {
             let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
             (name.as_str().to_string(), value)
@@ -357,9 +363,16 @@ async fn serve_public(state: Arc<State>, mut request: Request<Incoming>) -> Resp
         headers,
         body,
     };
-    call(&state, &target, invocation_id, invoke_request, upgrade)
-        .await
-        .0
+    call(
+        &state,
+        &target,
+        invocation_id,
+        invoke_request,
+        upgrade,
+        true,
+    )
+    .await
+    .0
 }
 
 /// Header with the parameters of a custom route, as a JSON object.
@@ -375,13 +388,15 @@ fn is_websocket(headers: &hyper::HeaderMap) -> bool {
 
 /// Invokes the live version of `target` with `request` and returns its
 /// response, plus, if it answered, the task that ends with the invocation
-/// and writes its `invocations.jsonl` line.
+/// and writes its `invocations.jsonl` line. A client request (`from_client`)
+/// to a version with `verify_jwt` is answered 401 without a valid JWT.
 async fn call(
     state: &Arc<State>,
     target: &Function,
     invocation_id: String,
-    request: InvokeRequest,
+    mut request: InvokeRequest,
     upgrade: Option<Upgrade>,
+    from_client: bool,
 ) -> (Response<Body>, Option<JoinHandle<()>>) {
     // The version is captured on admission and kept until the end, even if
     // another one is deployed meanwhile.
@@ -389,6 +404,38 @@ async fn call(
     let version = admitted.version.clone();
     let number = version.number.to_string();
     let started = Instant::now();
+    if from_client && version.verify_jwt {
+        let secrets = state.secrets.get(&version.project);
+        let authorization = request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .map(|(_, value)| value.as_str());
+        let secret = secrets.values.get(auth::JWT_SECRET).map(String::as_str);
+        match auth::verify(authorization, secret) {
+            Some(claims) => request.headers.push((CLAIMS_HEADER.to_string(), claims)),
+            None => {
+                let outcome = Outcome {
+                    result: Err(InvokeError::InvalidJwt),
+                    cpu_ms: 0.0,
+                    memory_bytes: 0,
+                };
+                let status = StatusCode::UNAUTHORIZED;
+                record(
+                    state,
+                    &version,
+                    &invocation_id,
+                    status.as_u16(),
+                    started,
+                    &outcome,
+                );
+                let mut response = error_response(status, "invalid_jwt");
+                set_header(&mut response, "x-chispa-version", &number);
+                set_header(&mut response, "x-chispa-invocation-id", &invocation_id);
+                return (response, None);
+            }
+        }
+    }
     let permit = target.permits.clone().acquire_owned().await;
     let invocation = state
         .workers
@@ -425,6 +472,7 @@ async fn call(
                 InvokeError::Function(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 InvokeError::Limit(limit) => StatusCode::from_u16(limit.status())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                InvokeError::InvalidJwt => StatusCode::UNAUTHORIZED,
             };
             let response = error_response(status, error.outcome());
             outcome.result = Err(error);
@@ -612,7 +660,8 @@ async fn fire(state: &Arc<State>, target: &Function, project: &str, function: &s
         body: Vec::new(),
     };
     let invocation_id = uuid::Uuid::new_v4().to_string();
-    let (response, ended) = call(state, target, invocation_id, request, None).await;
+    // Scheduled runs come from the host, not a client: no JWT to verify.
+    let (response, ended) = call(state, target, invocation_id, request, None, false).await;
     // A streamed body only flows while someone reads it.
     let _ = response.into_body().collect().await;
     if let Some(ended) = ended {

@@ -3,7 +3,7 @@
 // It loads the deno_web scripts, defines the web globals plus Headers,
 // Request and Response, and leaves `globalThis.__chispaFinalize`, which the
 // host calls on every new runtime: it installs `Deno`, `EdgeRuntime` and
-// `Chispa` and
+// `Chispa` (`tmp` and `pg`) and
 // removes `Deno.core` and `__bootstrap` from the global scope. That step
 // cannot happen here because deno_core reads `Deno.core` callbacks when a
 // runtime is created from the snapshot.
@@ -14,6 +14,10 @@ import { core } from "ext:core/mod.js";
 import {
   op_chispa_console,
   op_chispa_env_get,
+  op_chispa_fetch,
+  op_chispa_fetch_close,
+  op_chispa_fetch_read,
+  op_chispa_pg_query,
   op_chispa_serve,
   op_chispa_stream_abort,
   op_chispa_stream_end,
@@ -551,6 +555,77 @@ class Response {
 }
 mixinBody(Response);
 
+// --- fetch -------------------------------------------------------------------
+
+/**
+ * Outbound fetch through the host, which only connects to the `egress` of
+ * the function and rejects anything else with a TypeError. The request
+ * body is sent whole; the response body is a ReadableStream read from the
+ * host chunk by chunk. Redirects are not followed.
+ */
+async function fetch(input, init = undefined) {
+  const request = new Request(input, init);
+  const body = request.method === "GET" || request.method === "HEAD"
+    ? new Uint8Array(0)
+    : await consumeBody(request);
+  const head = await op_chispa_fetch(
+    request.method,
+    request.url,
+    headerList(request.headers).map(([name, value]) => [name, value]),
+    body,
+  );
+  const id = head.id;
+  let stream = null;
+  if (request.method === "HEAD" || NULL_BODY_STATUS.includes(head.status)) {
+    op_chispa_fetch_close(id);
+  } else {
+    stream = new ReadableStream({
+      async pull(controller) {
+        const chunk = await op_chispa_fetch_read(id);
+        if (chunk === null) {
+          controller.close();
+        } else {
+          controller.enqueue(chunk);
+        }
+      },
+      cancel() {
+        op_chispa_fetch_close(id);
+      },
+    });
+  }
+  return new Response(stream, {
+    status: head.status,
+    statusText: head.statusText,
+    headers: head.headers,
+  });
+}
+
+// --- Chispa.pg ---------------------------------------------------------------
+
+/** A parameter as the host takes it: JSON values, Dates as ISO strings. */
+function pgParam(value) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  return value;
+}
+
+const pg = {
+  // Resolves to `{ rows, rowCount }`; a Postgres error rejects with it.
+  async query(sql, params = []) {
+    if (!Array.isArray(params)) {
+      throw new TypeError("Chispa.pg.query params must be an array");
+    }
+    return await op_chispa_pg_query(String(sql), params.map(pgParam));
+  },
+};
+
 // --- WebSocket ---------------------------------------------------------------
 
 /** The socket of each response made by `Deno.upgradeWebSocket`. */
@@ -948,6 +1023,7 @@ const globals = {
   clearInterval,
   clearTimeout,
   console,
+  fetch,
   setInterval,
   setTimeout,
   structuredClone,
@@ -961,5 +1037,5 @@ defineGlobal("__chispaFinalize", () => {
   delete globalThis.__bootstrap;
   defineGlobal("Deno", { serve, env, upgradeWebSocket });
   defineGlobal("EdgeRuntime", edgeRuntime);
-  defineGlobal("Chispa", { tmp });
+  defineGlobal("Chispa", { tmp, pg });
 });

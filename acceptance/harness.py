@@ -5,7 +5,8 @@ picks free ports, runs `chispa serve` with its data directory under
 `target/acceptance/<name>/data/`, deploys functions through the admin API,
 offers a small HTTP client and a minimal WebSocket client, writes JSONL
 artifacts and stops the server on exit. It also runs the local
-OpenTelemetry collector, fetched with `scripts/fetch-deps.sh` if missing.
+OpenTelemetry collector, fetched with `scripts/fetch-deps.sh` if missing, a
+temporary Postgres on a Unix socket only, and `chispa services`.
 """
 
 import atexit
@@ -353,9 +354,10 @@ class Server:
     def request(self, method, path, body=None, headers=None, timeout=30):
         return http_request(self.url(path), method, body, headers, timeout)
 
-    def deploy(self, project, function, directory):
+    def deploy(self, project, function, directory, manifest=None):
         """Uploads every file of `directory` (a path, or a name under
-        `acceptance/functions/`) and returns the new version number."""
+        `acceptance/functions/`) and returns the new version number. Keys of
+        `manifest` replace those of its `function.json`."""
         directory = Path(directory)
         if not directory.is_absolute():
             directory = FUNCTIONS / directory
@@ -364,6 +366,10 @@ class Server:
             for path in sorted(directory.rglob("*"))
             if path.is_file()
         }
+        if manifest:
+            files["function.json"] = json.dumps(
+                {**json.loads(files["function.json"]), **manifest}
+            )
         response = http_request(
             f"http://{self.admin}/_chispa/v1/projects/{project}/functions/{function}",
             "PUT",
@@ -375,6 +381,154 @@ class Server:
                 f"deploy {project}/{function} failed: {response.status} {response.text()}"
             )
         return response.json()["version"]
+
+    def set_secrets(self, project, values):
+        """Adds or replaces secrets of `project` through the admin API."""
+        response = http_request(
+            f"http://{self.admin}/_chispa/v1/projects/{project}/secrets",
+            "PUT",
+            json.dumps(values),
+            {"content-type": "application/json"},
+        )
+        if response.status != 204:
+            raise RuntimeError(f"secrets {project} failed: {response.status} {response.text()}")
+
+
+def canary():
+    """A canary secret value: `chispa-canary-` and 16 hex digits."""
+    return "chispa-canary-" + os.urandom(8).hex()
+
+
+class Postgres:
+    """A temporary PostgreSQL in `target/acceptance/<name>/pg/`: `initdb
+    -U chispa --auth=trust` into `pg/data/`, started with `pg_ctl` without
+    TCP (`listen_addresses=''`) and with its socket in `pg/` on a free port
+    number. `url` is the `DATABASE_URL` of chispa; stopped on exit."""
+
+    def __init__(self, name):
+        self.dir = artifacts_dir(name) / "pg"
+        self.data = self.dir / "data"
+        self.port = None
+        self.url = None
+        self.started = False
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
+
+    def start(self):
+        if self.dir.exists():
+            shutil.rmtree(self.dir)
+        self.dir.mkdir(parents=True)
+        log = self.dir / "initdb.log"
+        with open(log, "wb") as out:
+            subprocess.run(
+                ["initdb", "-U", "chispa", "--auth=trust", "-D", self.data],
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+        self.port = free_port()
+        options = f"-c listen_addresses='' -k {self.dir} -p {self.port}"
+        subprocess.run(
+            ["pg_ctl", "-D", self.data, "-l", self.dir / "postgres.log", "-w",
+             "-o", options, "start"],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        self.started = True
+        atexit.register(self.stop)
+        self.url = f"host={self.dir} port={self.port} user=chispa dbname=postgres"
+        return self
+
+    def psql(self, sql):
+        """Runs `sql` with psql, stopping at the first error."""
+        subprocess.run(
+            ["psql", "-X", "-q", "-h", self.dir, "-p", str(self.port), "-U", "chispa",
+             "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", sql],
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+
+    def stop(self):
+        if self.started:
+            self.started = False
+            subprocess.run(
+                ["pg_ctl", "-D", self.data, "-m", "fast", "-w", "stop"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+
+class Services:
+    """A `chispa services` process on a free port, with its data under
+    `target/acceptance/<name>/services/` and a canary service key; `addr`
+    is the `host:port` it printed when ready."""
+
+    def __init__(self, name, ready_timeout=120):
+        self.dir = artifacts_dir(name)
+        self.data = self.dir / "services"
+        self.key = canary()
+        self.addr = None
+        self.ready_timeout = ready_timeout
+        self.process = None
+        self._stderr = None
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
+
+    def start(self):
+        binary = ensure_binary()
+        if self.data.exists():
+            shutil.rmtree(self.data)
+        self._stderr = open(self.dir / "services.stderr.log", "wb")
+        self.process = subprocess.Popen(
+            [binary, "services", "--listen", f"127.0.0.1:{free_port()}",
+             "--data", self.data, "--service-key", self.key],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr,
+            text=True,
+        )
+        atexit.register(self.stop)
+        lines = queue.Queue()
+
+        def drain():
+            for line in self.process.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=drain, daemon=True).start()
+        prefix = "chispa services listening "
+        try:
+            line = lines.get(timeout=self.ready_timeout)
+        except queue.Empty:
+            line = None
+        if line is None or not line.startswith(prefix):
+            self.stop()
+            raise RuntimeError(f"chispa services did not get ready: {line!r}")
+        self.addr = line[len(prefix):].strip()
+        return self
+
+    def url(self):
+        return f"http://{self.addr}"
+
+    def stop(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        if self._stderr is not None:
+            self._stderr.close()
+            self._stderr = None
 
 
 COLLECTOR_CONFIG = """\

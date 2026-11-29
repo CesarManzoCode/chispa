@@ -41,6 +41,10 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 
 - Auth, Storage y Realtime son equivalentes locales mínimos, no los servicios de Supabase: JWT HS256 con secreto compartido, un subconjunto de la API de Storage sobre archivos y difusión por WebSocket sin el protocolo Phoenix ni cambios de Postgres.
 - Postgres es el PostgreSQL 18 del sistema, sin pooler ni RLS configurado.
+- `fetch` saliente solo habla HTTP/1.1 sin TLS (`https:` es `TypeError`), abre una conexión por petición, no sigue redirecciones, envía el cuerpo de la petición entero (no en stream) y no atiende `AbortSignal`. La lista `egress` compara el `host:port` literal de la URL: `localhost` y `127.0.0.1` son destinos distintos y un nombre se resuelve sin comprobar a qué IP apunta.
+- `Chispa.pg` usa una sola conexión por proyecto, sin pool ni TLS, y sin transacciones explícitas entre llamadas (otra invocación del proyecto puede intercalar consultas en la misma conexión). Solo convierte los tipos de §2: otra columna o un parámetro de otro tipo (por ejemplo `timestamptz`; se puede pasar como texto con `$1::text::timestamptz`) es un error. `timestamptz` sale con milisegundos: los microsegundos se truncan, y una fecha anterior a 1970 sale como `1970-01-01T00:00:00.000Z`.
+- Con `verify_jwt` no se comprueba `aud` ni `iss`, solo la firma HS256 y `exp` (sin margen). Las ejecuciones programadas no pasan por la verificación: las lanza el host, no un cliente.
+- Storage no guarda el `content-type` del objeto (las descargas salen como `application/octet-stream`), no tiene `x-upsert` (un `POST` reemplaza), ni metadatos, URLs firmadas o cuotas, y lee y escribe cada objeto entero en memoria. Realtime no exige clave al suscribirse, no guarda mensajes para suscriptores que lleguen después y no decodifica `%xx` en el tópico.
 - La inferencia de IA la hace un llama-server local con un modelo de 135M parámetros; la función solo la orquesta.
 
 ## Pruebas

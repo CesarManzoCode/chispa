@@ -45,6 +45,19 @@ enum Command {
         #[command(subcommand)]
         command: SecretsCommand,
     },
+    /// Runs the local Storage and Realtime services.
+    Services {
+        /// Address to listen on, e.g. 127.0.0.1:9800.
+        #[arg(long)]
+        listen: String,
+        /// Data directory: Storage objects live under <data>/storage/.
+        #[arg(long)]
+        data: PathBuf,
+        /// Key that every Storage and broadcast call must send as
+        /// `Authorization: Bearer <key>`.
+        #[arg(long)]
+        service_key: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -80,6 +93,11 @@ fn main() -> ExitCode {
                     pairs,
                 },
         } => set_secrets(&admin, &project, &pairs),
+        Command::Services {
+            listen,
+            data,
+            service_key,
+        } => services(&listen, &data, &service_key),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -119,6 +137,30 @@ fn serve(config: &Path, data: &Path) -> Result<(), String> {
         Ok::<(), String>(())
     })?;
     // In-flight invocations and their blocking tasks are abandoned.
+    runtime.shutdown_background();
+    Ok(())
+}
+
+fn services(listen: &str, data: &Path, service_key: &str) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    runtime.block_on(async {
+        let addr = chispa::services::start(listen, data, service_key)
+            .await
+            .map_err(|e| format!("services: {e}"))?;
+        let mut terminate =
+            signal(SignalKind::terminate()).map_err(|e| format!("signal handler: {e}"))?;
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|e| format!("signal handler: {e}"))?;
+        println!("chispa services listening {addr}");
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        Ok::<(), String>(())
+    })?;
     runtime.shutdown_background();
     Ok(())
 }

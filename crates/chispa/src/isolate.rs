@@ -6,7 +6,8 @@
 //! `EdgeRuntime.waitUntil` promises (vault/CONTRACT.md §8).
 //!
 //! A bound isolate has its own `Chispa.tmp` directory, removed when the
-//! isolate is dropped.
+//! isolate is dropped, and the host's outbound I/O for `fetch` and
+//! `Chispa.pg` (see src/fetch.rs and src/pg.rs).
 //!
 //! An isolate must be created inside a tokio runtime: creating a `JsRuntime`
 //! outside one aborts the process (vault/RESEARCH.md §1).
@@ -45,7 +46,9 @@ use tokio::sync::mpsc;
 use crate::extension;
 use crate::extension::BodySink;
 use crate::extension::ConsoleSink;
+use crate::extension::FetchBodies;
 use crate::extension::FunctionEnv;
+use crate::extension::HostIo;
 use crate::extension::ServeState;
 use crate::extension::SocketIn;
 use crate::extension::SocketOut;
@@ -108,6 +111,9 @@ pub enum InvokeError {
     Function(String),
     /// A limit terminated the isolate.
     Limit(Limit),
+    /// `verify_jwt` is on and the request has no valid JWT: the function
+    /// did not run.
+    InvalidJwt,
 }
 
 impl InvokeError {
@@ -117,6 +123,7 @@ impl InvokeError {
             InvokeError::Boot(_) => "boot_error",
             InvokeError::Function(_) => "function_error",
             InvokeError::Limit(limit) => limit.code(),
+            InvokeError::InvalidJwt => "invalid_jwt",
         }
     }
 }
@@ -128,6 +135,7 @@ impl fmt::Display for InvokeError {
                 write!(f, "{}: {message}", self.outcome())
             }
             InvokeError::Limit(limit) => f.write_str(limit.code()),
+            InvokeError::InvalidJwt => f.write_str(self.outcome()),
         }
     }
 }
@@ -274,6 +282,12 @@ impl Isolate {
     /// Sets where the `console` output of the next invocation goes.
     pub fn set_console(&mut self, sink: ConsoleSink) {
         self.runtime.op_state().borrow_mut().put(sink);
+    }
+
+    /// Sets the outbound I/O of `fetch` and `Chispa.pg`; the worker installs
+    /// it before binding.
+    pub fn set_host(&mut self, io: HostIo) {
+        self.runtime.op_state().borrow_mut().put(io);
     }
 
     /// Binds the isolate to a function version: its directory, entrypoint,
@@ -445,6 +459,11 @@ impl Isolate {
             .with_event_loop_promise(Box::pin(call), PollEventLoopOptions::default())
             .await;
         self.runtime.op_state().borrow_mut().try_take::<BodySink>();
+        // Unread `fetch` bodies end with the invocation.
+        self.runtime
+            .op_state()
+            .borrow_mut()
+            .put(FetchBodies::default());
         // Closes the connection of the socket, if any.
         self.runtime
             .op_state()

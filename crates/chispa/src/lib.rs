@@ -4,22 +4,27 @@
 //! them, the per-invocation limits that terminate them, the worker threads
 //! that own them, the version store, the project secrets and the redaction
 //! of logs, the custom routes and scheduled functions of each project, and
-//! the public and admin HTTP servers, and the OTLP export and threshold
-//! alerts of every invocation.
+//! the public and admin HTTP servers, the OTLP export and threshold
+//! alerts of every invocation, outbound `fetch`, JWT verification,
+//! `Chispa.pg`, and the local Storage and Realtime of `chispa services`.
 
 pub mod alerts;
+pub mod auth;
 pub mod client;
 pub mod config;
 pub mod extension;
+pub mod fetch;
 pub mod isolate;
 pub mod limits;
 pub mod loader;
+pub mod pg;
 pub mod pool;
 pub mod redact;
 pub mod routes;
 pub mod schedule;
 pub mod secrets;
 pub mod server;
+pub mod services;
 pub mod store;
 pub mod telemetry;
 pub mod worker;

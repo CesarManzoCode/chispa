@@ -35,7 +35,10 @@
 //! (vault/CONTRACT.md D21). It covers the whole invocation, stream and
 //! background tasks included.
 //!
-//! Each bound isolate gets `<data>/tmp/<isolate-id>/` for `Chispa.tmp`.
+//! Each bound isolate gets `<data>/tmp/<isolate-id>/` for `Chispa.tmp`,
+//! and outbound I/O that runs on the caller's multi-threaded runtime: `fetch`
+//! to the `egress` of its version (src/fetch.rs) and `Chispa.pg` to the
+//! `DATABASE_URL` of its project (src/pg.rs).
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -59,6 +62,7 @@ use tokio::sync::oneshot;
 
 use crate::config::PoolConfig;
 use crate::extension::ConsoleSink;
+use crate::extension::HostIo;
 use crate::extension::RESERVED_ENV_PREFIX;
 use crate::isolate::InvokeError;
 use crate::isolate::InvokeRequest;
@@ -67,6 +71,8 @@ use crate::isolate::Isolate;
 use crate::limits::Limit;
 use crate::limits::Limits;
 use crate::limits::Meter;
+use crate::pg::DATABASE_URL;
+use crate::pg::Postgres;
 use crate::pool::WarmPool;
 use crate::pool::rss_mb;
 use crate::redact::JsonlLog;
@@ -142,6 +148,9 @@ struct Shared {
     console: Arc<JsonlLog>,
     /// `<data>/tmp/`, parent of every isolate's `Chispa.tmp` directory.
     tmp_root: PathBuf,
+    /// The multi-threaded runtime where `fetch` and `Chispa.pg` run.
+    io: tokio::runtime::Handle,
+    pg: Arc<Postgres>,
 }
 
 struct Worker {
@@ -161,7 +170,8 @@ impl Workers {
     /// Starts `count` worker threads whose isolates are created from the
     /// base snapshot if `use_snapshot` and pooled as `pool` says, see the
     /// project `secrets`, write their `console` output to `console` and keep
-    /// their `Chispa.tmp` files under `tmp_root`.
+    /// their `Chispa.tmp` files under `tmp_root`. Must be called inside the
+    /// multi-threaded runtime that will run their outbound I/O.
     pub fn start(
         count: usize,
         use_snapshot: bool,
@@ -177,6 +187,8 @@ impl Workers {
             secrets,
             console,
             tmp_root,
+            io: tokio::runtime::Handle::current(),
+            pg: Arc::default(),
         });
         let workers = (0..count)
             .map(|index| {
@@ -460,6 +472,14 @@ async fn handle(job: Job, pools: Rc<Pools>) {
         if !bound {
             let env = bind_env(&version.env, &secrets.values);
             let tmp = shared.tmp_root.join(uuid::Uuid::new_v4().to_string());
+            isolate.set_host(HostIo {
+                fetch: crate::fetch::fetcher(shared.io.clone(), version.egress.clone()),
+                pg: shared.pg.clone().querier(
+                    shared.io.clone(),
+                    version.project.clone(),
+                    secrets.values.get(DATABASE_URL).cloned(),
+                ),
+            });
             isolate
                 .bind(&version.dir, &version.entrypoint, env, tmp)
                 .await?;
