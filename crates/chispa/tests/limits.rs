@@ -62,7 +62,16 @@ fn limits_terminate_and_the_worker_keeps_serving() {
         assert_eq!(next.body, b"healthy");
     }
 
-    let log = std::fs::read_to_string(data.join("logs/invocations.jsonl")).unwrap();
+    // The line of an invocation is written once it ends, after its response.
+    let path = data.join("logs/invocations.jsonl");
+    let mut log = String::new();
+    for _ in 0..100 {
+        log = std::fs::read_to_string(&path).unwrap_or_default();
+        if log.lines().count() >= 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let lines: Vec<serde_json::Value> = log
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())

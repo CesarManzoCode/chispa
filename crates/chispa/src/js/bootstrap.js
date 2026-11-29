@@ -18,6 +18,7 @@ import {
   op_chispa_fetch_close,
   op_chispa_fetch_read,
   op_chispa_pg_query,
+  op_chispa_random_uuid,
   op_chispa_serve,
   op_chispa_stream_abort,
   op_chispa_stream_end,
@@ -950,6 +951,12 @@ for (const name of ["debug", "log", "info", "warn", "error"]) {
   };
 }
 
+const crypto = {
+  randomUUID() {
+    return op_chispa_random_uuid();
+  },
+};
+
 const edgeRuntime = {
   // The invocation, and its isolate, last until the promise settles.
   waitUntil(promise) {
@@ -1023,6 +1030,7 @@ const globals = {
   clearInterval,
   clearTimeout,
   console,
+  crypto,
   fetch,
   setInterval,
   setTimeout,

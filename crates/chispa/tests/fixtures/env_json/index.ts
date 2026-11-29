@@ -8,6 +8,7 @@ Deno.serve((_req: Request): Response =>
         typeof (Deno as unknown as Loose).core,
         typeof (globalThis as unknown as Loose).__bootstrap,
       ].join(","),
+      "x-uuid": crypto.randomUUID(),
     },
   })
 );

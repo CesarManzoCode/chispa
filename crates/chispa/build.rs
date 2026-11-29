@@ -10,6 +10,8 @@ use deno_core::ExtensionFileSourceCode;
 use deno_core::snapshot::CreateSnapshotOptions;
 use deno_core::snapshot::create_snapshot;
 
+// Only the ops and JS matter here; the host-side types go unused.
+#[allow(dead_code)]
 #[path = "src/extension.rs"]
 mod extension;
 

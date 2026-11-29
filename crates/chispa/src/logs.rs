@@ -77,7 +77,11 @@ pub fn merge(
     // Stable: on a tie, `console` stays first.
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let skip = last.map_or(0, |last| entries.len().saturating_sub(last));
-    entries.into_iter().skip(skip).map(|(_, line)| line).collect()
+    entries
+        .into_iter()
+        .skip(skip)
+        .map(|(_, line)| line)
+        .collect()
 }
 
 /// Prints the merged lines of `data`, the `last` ones if set, and with
@@ -169,7 +173,10 @@ mod tests {
                 "2026-11-28T10:00:00.400Z p/h v3 546 cpu_time_exceeded 201ms id=33333333-3333-4333-8333-333333333333",
             ]
         );
-        assert_eq!(merge(CONSOLE, INVOCATIONS, &Filter::default(), Some(1)).len(), 1);
+        assert_eq!(
+            merge(CONSOLE, INVOCATIONS, &Filter::default(), Some(1)).len(),
+            1
+        );
     }
 
     #[test]

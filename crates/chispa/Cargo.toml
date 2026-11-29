@@ -40,3 +40,4 @@ deno_core = "=0.413.0"
 deno_error = "=0.7.1"
 deno_web = "=0.291.0"
 deno_webidl = "=0.260.0"
+uuid = { version = "=1.29.3", features = ["v4"] }

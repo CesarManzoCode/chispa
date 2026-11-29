@@ -122,8 +122,7 @@ fn serve(target: &Target, mut request: Request<Incoming>) -> Response<Full<Bytes
             let key = request
                 .headers()
                 .get("sec-websocket-key")
-                .and_then(|key| key.to_str().ok())
-                .map(derive_accept_key);
+                .map(|key| derive_accept_key(key.as_bytes()));
             let Some(accept) = key else {
                 return reply(StatusCode::BAD_REQUEST, "expected a WebSocket".into());
             };
@@ -181,12 +180,7 @@ pub fn version_json() -> serde_json::Value {
 
 /// Body of `GET /json/list`: the target `id`, `project/function`, served at
 /// `addr`.
-pub fn list_json(
-    addr: SocketAddr,
-    id: &str,
-    project: &str,
-    function: &str,
-) -> serde_json::Value {
+pub fn list_json(addr: SocketAddr, id: &str, project: &str, function: &str) -> serde_json::Value {
     let ws = format!("{addr}/ws/{id}");
     json!([{
         "description": "chispa",
@@ -260,7 +254,11 @@ mod tests {
         let version = version_json();
         assert_eq!(version["Protocol-Version"], "1.3");
         assert!(version["Browser"].as_str().unwrap().starts_with("chispa/"));
-        assert!(version["V8-Version"].as_str().is_some_and(|v| !v.is_empty()));
+        assert!(
+            version["V8-Version"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+        );
     }
 
     #[test]

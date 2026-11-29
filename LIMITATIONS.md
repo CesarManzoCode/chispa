@@ -34,6 +34,8 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - La exportación OTLP no reintenta: si el colector no responde, ese lote de spans y métricas se pierde (queda una línea en stderr). El cliente no tiene tiempo de espera, así que un colector colgado detiene los envíos siguientes y el vaciado al apagar.
 - Las invocaciones en curso al recibir SIGTERM o SIGINT no se exportan ni se registran: el proceso sale tras vaciar el lote pendiente.
 - Las alertas solo se escriben en `alerts.jsonl`; no hay notificación a ningún servicio. Una función con menos invocaciones que `min_invocations` en la ventana nunca dispara.
+- La línea de una invocación en `invocations.jsonl` se escribe cuando la invocación termina, después de enviar la respuesta: quien lea el archivo en cuanto recibe la respuesta puede no encontrarla todavía.
+- `crypto` solo tiene `randomUUID`: no hay `crypto.getRandomValues` ni `crypto.subtle`.
 
 ## Nivel microVM
 
@@ -62,3 +64,4 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 
 - Los tiempos (arranque en frío, streaming, despliegue) se miden en esta máquina, con su carga del momento; no son cifras de producción.
 - El CI solo corre los tests de Rust; los scripts de aceptación necesitan Postgres, el colector, llama-server y KVM, y corren en local.
+- Los criterios de K2 que dependen de concurrencia y tiempos (streaming, WebSockets, segundo plano, programadas, alertas) pasaron en una sola corrida registrada del verificador; no se midió con qué frecuencia fallan de forma intermitente.

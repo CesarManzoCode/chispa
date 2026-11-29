@@ -121,11 +121,13 @@ impl JsonlLog {
         })
     }
 
-    /// Appends `line`, redacted with the secrets of `project`.
+    /// Appends `line`, redacted with the secrets of `project`, in a single
+    /// write so a reader never sees half of it.
     pub fn append(&self, project: &str, mut line: serde_json::Value) {
         self.redactor.redact_value(project, &mut line);
+        let text = format!("{line}\n");
         let mut file = self.file.lock().unwrap();
-        if let Err(error) = writeln!(file, "{line}") {
+        if let Err(error) = file.write_all(text.as_bytes()) {
             eprintln!("chispa: write log: {error}");
         }
     }

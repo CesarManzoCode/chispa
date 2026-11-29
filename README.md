@@ -13,10 +13,12 @@ Las funciones usan la API de Supabase Edge Functions (`Deno.serve`, `Deno.env.ge
 | --- | --- | --- |
 | K0 | Fundación: contrato, investigación con fuentes fijadas, plan | Hecha |
 | K1 | Núcleo del nivel isolate: enrutamiento, límites y terminación, aislamiento, secretos, snapshot y pool, despliegue en caliente | Cerrada |
-| K2 | Plataforma: streaming, WebSockets, segundo plano, programadas, efímero, rutas, OpenTelemetry y alertas, Auth/Postgres/Storage/Realtime, ejemplos, CLI e inspector | Pendiente |
+| K2 | Plataforma: streaming, WebSockets, segundo plano, programadas, efímero, rutas, OpenTelemetry y alertas, Auth/Postgres/Storage/Realtime, ejemplos, CLI e inspector | Cerrada |
 | K3 | Nivel microVM Firecracker, conjunto completo sin red bajo tope de memoria | Pendiente |
 
 ## Resultados
+
+### K1
 
 Medidos por el verificador de K1 el 2026-11-28 sobre el commit `ec524d5`, en esta máquina; las ocho pruebas de aceptación de K1 pasan.
 
@@ -29,6 +31,23 @@ Medidos por el verificador de K1 el 2026-11-28 sobre el commit `ec524d5`, en est
 | Arranque en frío | Mediana de 20 arranques: 18.00 ms sin pool ni snapshot, 3.63 ms con ambos; 4.96 veces más rápido |
 | Despliegue en caliente | 8 clientes y 5 despliegues: 616 peticiones, 0 fallidas, respuestas de las versiones 1 a 6 |
 | Aislamiento y secretos | Ningún intento filtra datos de otro proyecto, antes ni después de reciclar isolates; ningún valor canario aparece en los artefactos ni en el snapshot |
+
+### K2
+
+Medidos por el verificador de K2 el 2026-11-29, en esta máquina. La base es el commit `03c4dd4` con los arreglos del cierre. Pasan las 18 pruebas de aceptación de K2, y las de K0 y K1 siguen pasando.
+
+| Prueba | Resultado medido |
+| --- | --- |
+| Streaming | El primer trozo llega a los 200.62 ms de un total de 1206.21 ms, con el cuerpo exacto. El stream que gira en CPU se corta con `cpu_time_exceeded` |
+| WebSockets, segundo plano, programadas, almacenamiento efímero, rutas propias | Cada una produce exactamente la salida esperada |
+| OpenTelemetry | 12 invocaciones (`ok`, `function_error` y `cpu_time_exceeded`). Cada una deja exactamente un span `invoke` y un punto `chispa.invocation` con los ocho atributos `chispa.*` en el colector |
+| Alertas | La falla inyectada dispara `high_error_rate` y `high_latency` |
+| Auth | Un JWT válido llega con su identidad; uno inválido o caducado recibe 401 |
+| Postgres, Storage y Realtime | Filas y respuestas exactas |
+| Ejemplos | `mcp-server`, `static-site` y `url-shortener` responden exactamente lo esperado; `ai-inference` devuelve una respuesta no vacía del modelo local |
+| CLI | `deploy` imprime `deployed <p>/<f> v<n>` y `logs` imprime la línea de invocación del contrato |
+| Inspector | Un cliente de DevTools pone un breakpoint y recibe `Debugger.paused` con `hitBreakpoints` |
+| Secretos | Ningún valor canario aparece en los artefactos, en la salida del colector, en `alerts.jsonl` ni en el snapshot |
 
 Las verificaciones previas de la plataforma (V8, Firecracker, colector OpenTelemetry) están en [`vault/RESEARCH.md`](vault/RESEARCH.md).
 

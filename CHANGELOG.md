@@ -2,6 +2,25 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [K2] - 2026-11-29
+
+Plataforma del nivel isolate.
+
+### Añadido
+
+- Respuestas en streaming: un cuerpo `ReadableStream` sale por trozos a medida que llegan, con los límites de CPU y reloj de pared vigentes mientras el stream sigue abierto. Medido: el primer trozo llega a los 200.62 ms de un total de 1206.21 ms.
+- WebSockets con `Deno.upgradeWebSocket`, tareas en segundo plano con `EdgeRuntime.waitUntil`, funciones programadas con `schedule.interval_ms` (sin solaparse), almacenamiento efímero por isolate con `Chispa.tmp`, y rutas propias por proyecto con `:param` y `*`.
+- Un span y un punto de métrica OpenTelemetry por invocación, exportados a un colector local, y alertas de tasa de errores y de latencia p95 escritas en `alerts.jsonl`.
+- `fetch` saliente limitado a la lista `egress`, verificación de JWT con `verify_jwt`, `Chispa.pg.query` sobre el Postgres del proyecto y `chispa services` con Storage y Realtime locales.
+- Funciones de ejemplo: servidor MCP sin estado, sitio estático con `ETag` y 304, acortador de URLs sobre Postgres e inferencia con un modelo local.
+- `chispa logs`, para leer las invocaciones y la salida de `console`, e inspector de DevTools con `chispa serve --inspect`.
+- `crypto.randomUUID` en las funciones.
+- Importación de archivos de la función como texto con `with { type: "text" }`.
+
+### Decisiones
+
+- WebSockets, programadas y rutas propias (D26); exportador OTLP y alertas (D27); `fetch`, Auth, `Chispa.pg` y `chispa services` (D28); importación de texto y detalles de los ejemplos (D29); `chispa logs` e inspector (D30).
+
 ## [K1] - 2026-11-28
 
 Núcleo del nivel isolate.

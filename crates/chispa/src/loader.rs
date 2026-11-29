@@ -128,7 +128,9 @@ impl FunctionLoader {
     ) -> Result<ModuleSource, ModuleLoaderError> {
         let Bound { root, base } = self.bound()?;
         let path = Self::path_inside(&base, specifier).ok_or_else(|| denied(specifier.as_str()))?;
-        let relative = path.strip_prefix(&base).expect("path_inside checked the prefix");
+        let relative = path
+            .strip_prefix(&base)
+            .expect("path_inside checked the prefix");
         // Symlinks must not lead out of the function directory either.
         let real = root
             .join(relative)

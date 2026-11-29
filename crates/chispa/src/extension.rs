@@ -1,7 +1,7 @@
 //! The `chispa` deno_core extension: the ops behind `Deno.serve`,
 //! `Deno.env.get`, `console`, streamed response bodies, the server side of
-//! `Deno.upgradeWebSocket`, `Chispa.tmp`, outbound `fetch` and
-//! `Chispa.pg.query`, the bootstrap JS, and the extension list shared by
+//! `Deno.upgradeWebSocket`, `Chispa.tmp`, outbound `fetch`,
+//! `Chispa.pg.query` and `crypto.randomUUID`, the bootstrap JS, and the extension list shared by
 //! the snapshot built in `build.rs` and every runtime created from it.
 //!
 //! `build.rs` includes this file with `#[path]`, so it may only depend on
@@ -194,6 +194,12 @@ fn op_chispa_env_get(state: &mut OpState, #[string] name: String) -> Option<Stri
         .and_then(|env| env.0.get(&name).cloned())
 }
 
+#[op2]
+#[string]
+fn op_chispa_random_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 #[op2(fast)]
 fn op_chispa_console(state: &mut OpState, #[string] level: String, #[string] message: String) {
     if let Some(sink) = state.try_borrow::<ConsoleSink>() {
@@ -324,7 +330,7 @@ fn dir_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-#[op2]
+#[op2(fast)]
 fn op_chispa_tmp_write(
     state: &mut OpState,
     #[string] path: String,
@@ -353,7 +359,7 @@ fn op_chispa_tmp_read(state: &mut OpState, #[string] path: String) -> Result<Str
     std::fs::read_to_string(file).map_err(|e| tmp_error(&path, e))
 }
 
-#[op2]
+#[op2(fast)]
 fn op_chispa_tmp_remove(state: &mut OpState, #[string] path: String) -> Result<(), JsErrorBox> {
     let file = tmp_path(state, &path)?;
     std::fs::remove_file(file).map_err(|e| tmp_error(&path, e))
@@ -448,6 +454,7 @@ deno_core::extension!(
         op_chispa_serve,
         op_chispa_env_get,
         op_chispa_console,
+        op_chispa_random_uuid,
         op_chispa_stream_write,
         op_chispa_stream_end,
         op_chispa_stream_abort,

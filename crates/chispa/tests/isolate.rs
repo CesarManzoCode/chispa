@@ -52,6 +52,13 @@ async fn serves_json_with_env_and_hides_internals() {
             Some("undefined,undefined"),
             "snapshot={use_snapshot}"
         );
+        let uuid = response
+            .headers
+            .iter()
+            .find(|(name, _)| name == "x-uuid")
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 4);
     }
 }
 

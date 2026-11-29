@@ -350,9 +350,8 @@ impl Workers {
         worker.active.fetch_add(1, Ordering::Relaxed);
         drop(dispatch);
         let active = worker.active.clone();
-        let deadline = (!inspected).then(|| {
-            tokio::time::Instant::now() + Duration::from_millis(version.limits.wall_ms)
-        });
+        let deadline = (!inspected)
+            .then(|| tokio::time::Instant::now() + Duration::from_millis(version.limits.wall_ms));
         let control = Arc::new(Mutex::new(Control::default()));
         let (head, response) = oneshot::channel();
         let (reply, outcome) = oneshot::channel();
@@ -386,10 +385,7 @@ impl Workers {
 }
 
 /// Awaits `future` until `deadline`, if any; `None` if it passed first.
-async fn within<F: Future>(
-    deadline: Option<tokio::time::Instant>,
-    future: F,
-) -> Option<F::Output> {
+async fn within<F: Future>(deadline: Option<tokio::time::Instant>, future: F) -> Option<F::Output> {
     match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
         None => Some(future.await),
@@ -528,10 +524,14 @@ fn take_inspected(
     generation: u64,
     memory_mb: u64,
 ) -> (Isolate, bool) {
-    let usable = pools.inspected.borrow().as_ref().is_some_and(|i| match &i.bound {
-        Some((k, g)) => k == key && *g == generation,
-        None => i.memory_mb == memory_mb,
-    });
+    let usable = pools
+        .inspected
+        .borrow()
+        .as_ref()
+        .is_some_and(|i| match &i.bound {
+            Some((k, g)) => k == key && *g == generation,
+            None => i.memory_mb == memory_mb,
+        });
     if !usable {
         install_inspected(pools, memory_mb);
     }
