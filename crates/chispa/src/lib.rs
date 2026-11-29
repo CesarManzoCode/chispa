@@ -3,7 +3,8 @@
 //! bound to one function version each, the blank and warm pools that keep
 //! them, the per-invocation limits that terminate them, the worker threads
 //! that own them, the version store, the project secrets and the redaction
-//! of logs, and the public and admin HTTP servers.
+//! of logs, the custom routes and scheduled functions of each project, and
+//! the public and admin HTTP servers.
 
 pub mod client;
 pub mod config;
@@ -13,6 +14,8 @@ pub mod limits;
 pub mod loader;
 pub mod pool;
 pub mod redact;
+pub mod routes;
+pub mod schedule;
 pub mod secrets;
 pub mod server;
 pub mod store;

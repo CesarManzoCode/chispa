@@ -23,6 +23,10 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - El corte no llega justo en el límite: con `cpu_ms: 200` la respuesta 546 llegó 0.206 s después de enviar la petición, y con `wall_ms: 1500` la 504 llegó a 1.503 s.
 - El router reparte por carga antes que por isolate tibio: bajo carga, una invocación puede arrancar un isolate nuevo aunque haya uno tibio libre en otro worker.
 - Elegir worker y desplegar toman cada uno un candado único para todo el proceso; no se midió cuánto cuesta bajo carga.
+- El `WebSocket` del lado servidor no negocia subprotocolos ni extensiones (`protocol` y `extensions` son siempre `""`), `binaryType` es siempre `arraybuffer`, `bufferedAmount` es siempre 0 y `send` no acepta `Blob`.
+- Una invocación con WebSocket ocupa su isolate mientras el socket esté abierto y queda sujeta al reloj de pared de la función (150 s por defecto): un socket más largo se corta.
+- Las funciones programadas no recuperan los ticks perdidos y el intervalo nuevo de un despliegue se aplica tras la espera en curso; la cabecera `x-chispa-trigger` no se borra de las peticiones del cliente, así que una función no puede distinguir por ella una ejecución programada de una petición que la falsifique.
+- Los parámetros de las rutas propias llegan sin decodificar `%xx`.
 
 ## Nivel microVM
 

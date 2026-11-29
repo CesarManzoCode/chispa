@@ -2,6 +2,18 @@
 //! and `/<project>/<function>/<rest>` to the live version of the function,
 //! and the admin API (vault/CONTRACT.md §3, §4, §5, §6, §7 and §14).
 //!
+//! A path whose first segment after the project is not a function goes
+//! through the project's custom routes (src/routes.rs); the captured
+//! parameters reach the function as `x-chispa-route-params`, a header that
+//! is always removed from client requests (vault/CONTRACT.md §8).
+//!
+//! A function that answers with `Deno.upgradeWebSocket` gets a 101: the
+//! server takes over the connection from hyper and moves frames between it
+//! and the isolate with tokio-tungstenite while the invocation lasts.
+//!
+//! Scheduled functions are invoked here too, through the same path as a
+//! request, with `x-chispa-trigger: schedule` (src/schedule.rs).
+//!
 //! A response whose body is a stream goes out with `Transfer-Encoding:
 //! chunked`, each chunk as the function writes it; if the invocation is cut
 //! with the stream open, the connection closes without the final chunk
@@ -12,17 +24,22 @@
 //! the `Redactor` of src/redact.rs before it leaves the process.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
+use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use futures_util::SinkExt as _;
+use futures_util::StreamExt as _;
 use http_body_util::BodyExt as _;
 use http_body_util::Either;
 use http_body_util::Full;
@@ -37,18 +54,30 @@ use hyper::header::HeaderName;
 use hyper::header::HeaderValue;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
+use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::config::Config;
+use crate::extension::SocketIn;
+use crate::extension::SocketOut;
 use crate::isolate::BodyChunks;
 use crate::isolate::InvokeError;
 use crate::isolate::InvokeRequest;
 use crate::isolate::InvokeResponse;
+use crate::isolate::SocketEnds;
 use crate::redact::JsonlLog;
 use crate::redact::Redactor;
+use crate::routes::RouteSpec;
+use crate::routes::RouteTable;
 use crate::secrets::Secrets;
 use crate::store::Function;
 use crate::store::Store;
@@ -105,6 +134,9 @@ pub struct Running {
 
 struct State {
     store: Store,
+    routes: RouteTable,
+    /// Scheduled functions whose loop is running.
+    schedules: Mutex<HashSet<(String, String)>>,
     workers: Workers,
     secrets: Arc<Secrets>,
     redactor: Arc<Redactor>,
@@ -117,6 +149,7 @@ struct State {
 /// multi-threaded tokio runtime, which keeps serving afterwards.
 pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
     let store = Store::open(data, config.max_isolates_per_function)?;
+    let routes = RouteTable::open(data)?;
     let secrets = Arc::new(Secrets::open(data)?);
     let redactor = Arc::new(Redactor::new(secrets.clone()));
     std::fs::create_dir_all(data.join("logs"))?;
@@ -136,6 +169,8 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
 
     let state = Arc::new(State {
         store,
+        routes,
+        schedules: Mutex::default(),
         workers: Workers::start(
             config.workers,
             config.snapshot.enabled,
@@ -149,6 +184,9 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
         invocations,
         public,
     });
+    for (project, function) in state.store.names() {
+        ensure_schedule(&state, &project, &function);
+    }
     tokio::spawn(accept(public_listener, state.clone(), false));
     tokio::spawn(accept(admin_listener, state, true));
     Ok(Running { public, admin })
@@ -179,6 +217,7 @@ async fn accept(listener: TcpListener, state: Arc<State>, admin: bool) {
             // A client that goes away mid-request is not an error of ours.
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
                 .await;
         });
     }
@@ -206,21 +245,47 @@ fn error_response(status: StatusCode, code: &'static str) -> Response<Body> {
 
 // --- Public ------------------------------------------------------------------
 
-async fn serve_public(state: Arc<State>, request: Request<Incoming>) -> Response<Body> {
+/// The handshake of a WebSocket request: hyper's upgrade of the connection
+/// and the client's `sec-websocket-key`.
+struct Upgrade {
+    on: OnUpgrade,
+    key: String,
+}
+
+async fn serve_public(state: Arc<State>, mut request: Request<Incoming>) -> Response<Body> {
     let invocation_id = uuid::Uuid::new_v4().to_string();
-    let mut segments = request.uri().path().trim_start_matches('/').split('/');
-    let project = segments.next().unwrap_or("").to_string();
-    let function = segments.next().unwrap_or("").to_string();
-    let Some(target) = state.store.get(&project, &function) else {
+    let path = request.uri().path().to_string();
+    let after_slash = path.strip_prefix('/').unwrap_or(&path);
+    let (project, rest) = match after_slash.find('/') {
+        Some(slash) => (&after_slash[..slash], &after_slash[slash..]),
+        None => (after_slash, "/"),
+    };
+    let first = rest[1..].split('/').next().unwrap_or("");
+    let (target, params) = match state.store.get(project, first) {
+        Some(target) => (Some(target), None),
+        None => match state.routes.get(project) {
+            Some(routes) => match routes.find(rest) {
+                Some((function, params)) => (state.store.get(project, function), Some(params)),
+                None => (None, None),
+            },
+            None => (None, None),
+        },
+    };
+    let Some(target) = target else {
         let mut response = error_response(StatusCode::NOT_FOUND, "function_not_found");
         set_header(&mut response, "x-chispa-invocation-id", &invocation_id);
         return response;
     };
-    // The version is captured on admission and kept until the end, even if
-    // another one is deployed meanwhile.
-    let admitted = admit(&state, &target);
-    let version = admitted.version.clone();
 
+    let upgrade = is_websocket(request.headers()).then(|| Upgrade {
+        on: hyper::upgrade::on(&mut request),
+        key: request
+            .headers()
+            .get("sec-websocket-key")
+            .and_then(|key| key.to_str().ok())
+            .unwrap_or("")
+            .to_string(),
+    });
     let (parts, body) = request.into_parts();
     let host = parts
         .headers
@@ -229,14 +294,19 @@ async fn serve_public(state: Arc<State>, request: Request<Incoming>) -> Response
         .map(str::to_string)
         .unwrap_or_else(|| state.public.to_string());
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
-    let headers = parts
+    // Only the host may set the route parameters.
+    let mut headers: Vec<(String, String)> = parts
         .headers
         .iter()
+        .filter(|(name, _)| name.as_str() != ROUTE_PARAMS)
         .map(|(name, value)| {
             let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
             (name.as_str().to_string(), value)
         })
         .collect();
+    if let Some(params) = params {
+        headers.push((ROUTE_PARAMS.to_string(), json!(params).to_string()));
+    }
     let body = match body.collect().await {
         Ok(body) => body.to_bytes().to_vec(),
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "bad_request"),
@@ -247,30 +317,60 @@ async fn serve_public(state: Arc<State>, request: Request<Incoming>) -> Response
         headers,
         body,
     };
+    call(&state, &target, invocation_id, invoke_request, upgrade)
+        .await
+        .0
+}
 
+/// Header with the parameters of a custom route, as a JSON object.
+const ROUTE_PARAMS: &str = "x-chispa-route-params";
+
+/// A request to upgrade the connection to a WebSocket.
+fn is_websocket(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(hyper::header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+/// Invokes the live version of `target` with `request` and returns its
+/// response, plus, if it answered, the task that ends with the invocation
+/// and writes its `invocations.jsonl` line.
+async fn call(
+    state: &Arc<State>,
+    target: &Function,
+    invocation_id: String,
+    request: InvokeRequest,
+    upgrade: Option<Upgrade>,
+) -> (Response<Body>, Option<JoinHandle<()>>) {
+    // The version is captured on admission and kept until the end, even if
+    // another one is deployed meanwhile.
+    let admitted = admit(state, target);
+    let version = admitted.version.clone();
     let number = version.number.to_string();
     let started = Instant::now();
     let permit = target.permits.clone().acquire_owned().await;
     let invocation = state
         .workers
-        .invoke(version.clone(), invocation_id.clone(), invoke_request)
+        .invoke(version.clone(), invocation_id.clone(), request)
         .await;
 
-    let mut response = match invocation.response {
+    let (mut response, ended) = match invocation.response {
         Some(invoked) => {
-            let response = function_response(invoked);
-            // The invocation goes on while the body streams and the
-            // background tasks run; it ends, and is logged, afterwards.
+            let response = function_response(invoked, upgrade);
+            // The invocation goes on while the body streams, the socket is
+            // open and the background tasks run; it ends, and is logged,
+            // afterwards.
             let status = response.status().as_u16();
             let state = state.clone();
             let invocation_id = invocation_id.clone();
-            tokio::spawn(async move {
+            let ended = tokio::spawn(async move {
                 let outcome = invocation.outcome.await;
                 drop(permit);
                 record(&state, &version, &invocation_id, status, started, &outcome);
                 drop(admitted);
             });
-            response
+            (response, Some(ended))
         }
         None => {
             let mut outcome = invocation.outcome.await;
@@ -289,24 +389,49 @@ async fn serve_public(state: Arc<State>, request: Request<Incoming>) -> Response
             let response = error_response(status, error.outcome());
             outcome.result = Err(error);
             record(
-                &state,
+                state,
                 &version,
                 &invocation_id,
                 status.as_u16(),
                 started,
                 &outcome,
             );
-            response
+            (response, None)
         }
     };
     set_header(&mut response, "x-chispa-version", &number);
     set_header(&mut response, "x-chispa-invocation-id", &invocation_id);
-    response
+    (response, ended)
 }
 
 /// HTTP response of a function: its status, its headers and its whole or
-/// streamed body.
-fn function_response(invoked: InvokeResponse) -> Response<Body> {
+/// streamed body, or the 101 of a WebSocket handshake, whose frames a task
+/// relays from then on. A socket without a WebSocket request to upgrade is
+/// closed at once and answered with a `function_error`.
+fn function_response(invoked: InvokeResponse, upgrade: Option<Upgrade>) -> Response<Body> {
+    if let Some(socket) = invoked.socket {
+        let Some(upgrade) = upgrade else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "function_error");
+        };
+        let accept = derive_accept_key(upgrade.key.as_bytes());
+        tokio::spawn(relay(upgrade.on, socket));
+        let mut response = Response::new(full(Bytes::new()));
+        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        copy_headers(&mut response, &invoked.headers);
+        let headers = response.headers_mut();
+        headers.insert(
+            hyper::header::UPGRADE,
+            HeaderValue::from_static("websocket"),
+        );
+        headers.insert(
+            hyper::header::CONNECTION,
+            HeaderValue::from_static("Upgrade"),
+        );
+        if let Ok(accept) = HeaderValue::from_str(&accept) {
+            headers.insert(hyper::header::SEC_WEBSOCKET_ACCEPT, accept);
+        }
+        return response;
+    }
     let body = match invoked.stream {
         Some(chunks) => Either::Right(Streamed {
             chunks,
@@ -319,7 +444,13 @@ fn function_response(invoked: InvokeResponse) -> Response<Body> {
         Ok(status) => *response.status_mut() = status,
         Err(_) => *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR,
     }
-    for (name, value) in &invoked.headers {
+    copy_headers(&mut response, &invoked.headers);
+    response
+}
+
+/// Copies the headers a function set, except those of the framing.
+fn copy_headers(response: &mut Response<Body>, headers: &[(String, String)]) {
+    for (name, value) in headers {
         // hyper frames the body itself.
         if matches!(
             name.as_str(),
@@ -334,7 +465,119 @@ fn function_response(invoked: InvokeResponse) -> Response<Body> {
             response.headers_mut().append(name, value);
         }
     }
-    response
+}
+
+/// Moves frames between the upgraded connection and the invocation's
+/// socket until either side closes: the client closing, or the connection
+/// failing, reaches the function as a close event, and the invocation
+/// ending closes the connection.
+async fn relay(upgrade: OnUpgrade, socket: SocketEnds) {
+    let SocketEnds { events, mut out } = socket;
+    // Without the upgrade, dropping `events` closes the socket with 1006.
+    let Ok(upgraded) = upgrade.await else {
+        return;
+    };
+    let stream = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+    let (mut sink, mut stream) = stream.split();
+    if events.send(SocketIn::Open).is_err() {
+        return;
+    }
+    let mut closed = false;
+    loop {
+        tokio::select! {
+            message = stream.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    let _ = events.send(SocketIn::Text(text.as_str().to_string()));
+                }
+                Some(Ok(Message::Binary(data))) => {
+                    let _ = events.send(SocketIn::Binary(data.to_vec()));
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    let (code, reason) = frame.map_or((1005, String::new()), |frame| {
+                        (u16::from(frame.code), frame.reason.as_str().to_string())
+                    });
+                    let _ = events.send(SocketIn::Close(code, reason));
+                    closed = true;
+                }
+                // tungstenite answers pings itself.
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            },
+            message = out.recv() => {
+                let message = match message {
+                    Some(SocketOut::Text(text)) => Message::text(text),
+                    Some(SocketOut::Binary(data)) => Message::binary(data),
+                    Some(SocketOut::Close(code, reason)) => Message::Close(Some(CloseFrame {
+                        code: code.into(),
+                        reason: reason.into(),
+                    })),
+                    // The invocation ended.
+                    None => {
+                        let _ = sink.close().await;
+                        break;
+                    }
+                };
+                if sink.send(message).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    if !closed {
+        let _ = events.send(SocketIn::Close(1006, String::new()));
+    }
+}
+
+/// Starts the schedule loop of `project/function` if its live version is
+/// scheduled and no loop runs for it yet. The loop ends, and leaves the
+/// set, once the live version has no `schedule`; both checks happen under
+/// the same lock, so a deploy that adds a schedule back never finds a loop
+/// that is about to end.
+fn ensure_schedule(state: &Arc<State>, project: &str, function: &str) {
+    let Some(target) = state.store.get(project, function) else {
+        return;
+    };
+    let key = (project.to_string(), function.to_string());
+    {
+        let mut running = state.schedules.lock().unwrap();
+        if target.current.load().schedule_ms.is_none() || !running.insert(key.clone()) {
+            return;
+        }
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let interval = || {
+            let mut running = state.schedules.lock().unwrap();
+            let every = target.current.load().schedule_ms;
+            if every.is_none() {
+                running.remove(&key);
+            }
+            every.map(Duration::from_millis)
+        };
+        crate::schedule::run(interval, || fire(&state, &target, &key.0, &key.1)).await;
+    });
+}
+
+/// One scheduled run: `POST /<p>/<f>` with `x-chispa-trigger: schedule`,
+/// awaited until the invocation ends, body and background tasks included.
+async fn fire(state: &Arc<State>, target: &Function, project: &str, function: &str) {
+    let host = state.public.to_string();
+    let request = InvokeRequest {
+        method: "POST".into(),
+        url: format!("http://{host}/{project}/{function}"),
+        headers: vec![
+            ("host".into(), host),
+            ("x-chispa-trigger".into(), "schedule".into()),
+        ],
+        body: Vec::new(),
+    };
+    let invocation_id = uuid::Uuid::new_v4().to_string();
+    let (response, ended) = call(state, target, invocation_id, request, None).await;
+    // A streamed body only flows while someone reads it.
+    let _ = response.into_body().collect().await;
+    if let Some(ended) = ended {
+        let _ = ended.await;
+    }
 }
 
 /// Writes the `invocations.jsonl` line of an ended invocation, and its error,
@@ -418,7 +661,12 @@ struct DeployBody {
     files: BTreeMap<String, String>,
 }
 
-async fn serve_admin(state: &State, request: Request<Incoming>) -> Response<Body> {
+#[derive(Deserialize)]
+struct RoutesBody {
+    routes: Vec<RouteSpec>,
+}
+
+async fn serve_admin(state: &Arc<State>, request: Request<Incoming>) -> Response<Body> {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -441,6 +689,7 @@ async fn serve_admin(state: &State, request: Request<Incoming>) -> Response<Body
                     if let Some(old) = drained {
                         state.workers.drain(&old.key());
                     }
+                    ensure_schedule(state, project, function);
                     json_response(StatusCode::OK, json!({ "version": version }))
                 }
                 Err(message) => admin_error(StatusCode::BAD_REQUEST, &message),
@@ -472,6 +721,20 @@ async fn serve_admin(state: &State, request: Request<Incoming>) -> Response<Body
             let mut response = Response::new(full(Bytes::new()));
             *response.status_mut() = StatusCode::NO_CONTENT;
             response
+        }
+        (&Method::PUT, ["_chispa", "v1", "projects", project, "routes"]) => {
+            let body = match request.into_body().collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(_) => return admin_error(StatusCode::BAD_REQUEST, "unreadable body"),
+            };
+            let routes: RoutesBody = match serde_json::from_slice(&body) {
+                Ok(routes) => routes,
+                Err(e) => return admin_error(StatusCode::BAD_REQUEST, &e.to_string()),
+            };
+            match state.routes.set(project, routes.routes) {
+                Ok(count) => json_response(StatusCode::OK, json!({ "routes": count })),
+                Err(message) => admin_error(StatusCode::BAD_REQUEST, &message),
+            }
         }
         (&Method::POST, ["_chispa", "v1", "pool", "recycle"]) => {
             let destroyed = state.workers.recycle(None).await;

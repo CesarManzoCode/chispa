@@ -69,7 +69,9 @@ fn streams_chunk_by_chunk_and_confines_tmp() {
 
     // Raw socket: the time each chunk arrives is what is under test.
     let mut stream = TcpStream::connect(running.public).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let head = format!(
         "GET /platform/chunks HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         running.public
@@ -93,7 +95,8 @@ fn streams_chunk_by_chunk_and_confines_tmp() {
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(
-        head.to_ascii_lowercase().contains("transfer-encoding: chunked"),
+        head.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
         "{head}"
     );
     assert!(body.ends_with("0\r\n\r\n"), "{body:?}");

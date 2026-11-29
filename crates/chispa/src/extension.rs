@@ -1,5 +1,6 @@
 //! The `chispa` deno_core extension: the ops behind `Deno.serve`,
-//! `Deno.env.get`, `console`, streamed response bodies and `Chispa.tmp`, the
+//! `Deno.env.get`, `console`, streamed response bodies, the server side of
+//! `Deno.upgradeWebSocket` and `Chispa.tmp`, the
 //! bootstrap JS, and the extension list shared by the snapshot built in
 //! `build.rs` and every runtime created from it.
 //!
@@ -47,6 +48,49 @@ pub struct BodySink(pub Box<BodyFn>);
 
 /// Callback behind [`BodySink`].
 pub type BodyFn = dyn Fn(Option<Vec<u8>>) -> Pin<Box<dyn Future<Output = bool>>>;
+
+/// What the host tells the server-side `WebSocket` of an invocation.
+#[derive(Debug)]
+pub enum SocketIn {
+    /// The connection was upgraded: the socket is open.
+    Open,
+    Text(String),
+    Binary(Vec<u8>),
+    /// The client closed the socket, or the connection was lost (1006).
+    Close(u16, String),
+}
+
+/// What the server-side `WebSocket` sends to the client.
+#[derive(Debug)]
+pub enum SocketOut {
+    Text(String),
+    Binary(Vec<u8>),
+    Close(u16, String),
+}
+
+/// The server-side `WebSocket` of the current invocation: `next` resolves to
+/// the next [`SocketIn`], or `None` once the host side is gone, and `send`
+/// returns false once the connection is. The isolate installs one per
+/// upgraded invocation; dropping it closes the connection.
+pub struct SocketPort {
+    pub next: Box<SocketNextFn>,
+    pub send: Box<dyn Fn(SocketOut) -> bool>,
+}
+
+/// Callback behind [`SocketPort::next`].
+pub type SocketNextFn = dyn Fn() -> Pin<Box<dyn Future<Output = Option<SocketIn>>>>;
+
+/// A [`SocketIn`] as JS sees it: `kind` is `open`, `text`, `binary` or
+/// `close`.
+#[derive(deno_core::serde::Serialize)]
+#[serde(crate = "deno_core::serde")]
+struct JsSocketEvent {
+    kind: &'static str,
+    text: Option<String>,
+    binary: Option<deno_core::ToJsBuffer>,
+    code: u16,
+    reason: String,
+}
 
 /// Directory behind the virtual `/tmp/` of a bound isolate,
 /// `<data>/tmp/<isolate-id>/`, created on the first write.
@@ -125,6 +169,65 @@ async fn op_chispa_stream_end(state: Rc<RefCell<OpState>>) {
 #[op2(fast)]
 fn op_chispa_stream_abort(state: &mut OpState) {
     state.try_take::<BodySink>();
+}
+
+/// Waits for the next event of the invocation's `WebSocket`; a socket whose
+/// host side is gone reports a close with code 1006.
+#[op2]
+#[serde]
+async fn op_chispa_ws_next(state: Rc<RefCell<OpState>>) -> JsSocketEvent {
+    let next = state
+        .borrow()
+        .try_borrow::<SocketPort>()
+        .map(|port| (port.next)());
+    let event = match next {
+        Some(next) => next.await,
+        None => None,
+    };
+    let mut js = JsSocketEvent {
+        kind: "close",
+        text: None,
+        binary: None,
+        code: 1006,
+        reason: String::new(),
+    };
+    match event.unwrap_or(SocketIn::Close(1006, String::new())) {
+        SocketIn::Open => js.kind = "open",
+        SocketIn::Text(text) => {
+            js.kind = "text";
+            js.text = Some(text);
+        }
+        SocketIn::Binary(data) => {
+            js.kind = "binary";
+            js.binary = Some(data.into());
+        }
+        SocketIn::Close(code, reason) => {
+            js.code = code;
+            js.reason = reason;
+        }
+    }
+    js
+}
+
+fn socket_send(state: &OpState, message: SocketOut) -> bool {
+    state
+        .try_borrow::<SocketPort>()
+        .is_some_and(|port| (port.send)(message))
+}
+
+#[op2(fast)]
+fn op_chispa_ws_send_text(state: &mut OpState, #[string] text: String) -> bool {
+    socket_send(state, SocketOut::Text(text))
+}
+
+#[op2(fast)]
+fn op_chispa_ws_send_binary(state: &mut OpState, #[buffer] data: &[u8]) -> bool {
+    socket_send(state, SocketOut::Binary(data.to_vec()))
+}
+
+#[op2(fast)]
+fn op_chispa_ws_close(state: &mut OpState, code: u16, #[string] reason: String) {
+    socket_send(state, SocketOut::Close(code, reason));
 }
 
 /// Host path of a virtual `/tmp/` path. Anything outside `/tmp/`, or with
@@ -207,6 +310,10 @@ deno_core::extension!(
         op_chispa_stream_write,
         op_chispa_stream_end,
         op_chispa_stream_abort,
+        op_chispa_ws_next,
+        op_chispa_ws_send_text,
+        op_chispa_ws_send_binary,
+        op_chispa_ws_close,
         op_chispa_tmp_write,
         op_chispa_tmp_read,
         op_chispa_tmp_remove,

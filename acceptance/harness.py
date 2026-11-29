@@ -3,16 +3,20 @@
 Python 3 standard library only. It builds the release binary if missing,
 picks free ports, runs `chispa serve` with its data directory under
 `target/acceptance/<name>/data/`, deploys functions through the admin API,
-offers a small HTTP client, writes JSONL artifacts and stops the server on
-exit.
+offers a small HTTP client and a minimal WebSocket client, writes JSONL
+artifacts and stops the server on exit.
 """
 
 import atexit
+import base64
+import hashlib
 import http.client
 import json
+import os
 import queue
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -94,6 +98,121 @@ def http_request(url, method="GET", body=None, headers=None, timeout=30):
         return Response(raw.status, merged, data)
     finally:
         conn.close()
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class WebSocketClient:
+    """Minimal RFC 6455 client: the HTTP/1.1 upgrade handshake, masked text
+    frames out, and text, ping and close frames in. `status` and `accept_ok`
+    describe the handshake; a failed handshake raises RuntimeError."""
+
+    def __init__(self, address, path, headers=None, timeout=10):
+        host, port = address.rsplit(":", 1)
+        self.sock = socket.create_connection((host, int(port)), timeout=timeout)
+        self.buffer = b""
+        key = base64.b64encode(os.urandom(16)).decode()
+        lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {address}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        lines += [f"{name}: {value}" for name, value in (headers or {}).items()]
+        self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        while b"\r\n\r\n" not in self.buffer:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("connection closed during the handshake")
+            self.buffer += chunk
+        head, self.buffer = self.buffer.split(b"\r\n\r\n", 1)
+        status_line, *header_lines = head.decode("latin-1").split("\r\n")
+        self.status = int(status_line.split()[1])
+        self.headers = {}
+        for line in header_lines:
+            name, _, value = line.partition(":")
+            self.headers[name.strip().lower()] = value.strip()
+        expected = base64.b64encode(
+            hashlib.sha1((key + WS_GUID).encode()).digest()
+        ).decode()
+        self.accept_ok = self.headers.get("sec-websocket-accept") == expected
+        if self.status != 101:
+            raise RuntimeError(f"handshake answered {self.status}")
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            header = struct.pack("!BB", 0x80 | opcode, 0x80 | length)
+        elif length < 1 << 16:
+            header = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, length)
+        else:
+            header = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(header + mask + masked)
+
+    def _read(self, n):
+        while len(self.buffer) < n:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("connection closed")
+            self.buffer += chunk
+        data, self.buffer = self.buffer[:n], self.buffer[n:]
+        return data
+
+    def _recv_frame(self):
+        first, second = self._read(2)
+        opcode = first & 0x0F
+        length = second & 0x7F
+        if length == 126:
+            (length,) = struct.unpack("!H", self._read(2))
+        elif length == 127:
+            (length,) = struct.unpack("!Q", self._read(8))
+        mask = self._read(4) if second & 0x80 else None
+        payload = self._read(length)
+        if mask:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv(self):
+        """Next text message as `("text", str)`, or `("close", code)`."""
+        while True:
+            opcode, payload = self._recv_frame()
+            if opcode == 0x1:
+                return "text", payload.decode("utf-8")
+            if opcode == 0x8:
+                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else None
+                return "close", code
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+
+    def close(self, code=1000):
+        """Sends a close frame and returns the code of the server's close
+        frame, or None if the connection ended without one."""
+        self._send_frame(0x8, struct.pack("!H", code))
+        try:
+            while True:
+                kind, value = self.recv()
+                if kind == "close":
+                    return value
+        except (OSError, RuntimeError):
+            return None
+        finally:
+            self.sock.close()
+
+
+def read_jsonl(path):
+    """Rows of a JSONL file; none if it does not exist yet."""
+    if not Path(path).exists():
+        return []
+    with open(path, encoding="utf-8") as lines:
+        return [json.loads(line) for line in lines if line.strip()]
 
 
 def timed_request(server, fn, path, timeout=30):

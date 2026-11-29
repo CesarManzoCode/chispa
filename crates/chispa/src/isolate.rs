@@ -1,7 +1,8 @@
 //! One V8 isolate (a deno_core `JsRuntime`): created from the base snapshot
 //! or from scratch, bound once to a function version, and invoked with a
 //! request to get the handler's response. `finish` then ends the
-//! invocation: it sends a streamed body chunk by chunk and waits for the
+//! invocation: it sends a streamed body chunk by chunk, or runs the
+//! `WebSocket` of `Deno.upgradeWebSocket` until it closes, and waits for the
 //! `EdgeRuntime.waitUntil` promises (vault/CONTRACT.md §8).
 //!
 //! A bound isolate has its own `Chispa.tmp` directory, removed when the
@@ -19,6 +20,7 @@
 //! Its heap limit is fixed when it is created; CPU, peak heap and
 //! termination are tracked by its `Meter` (see src/limits.rs).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -45,6 +47,9 @@ use crate::extension::BodySink;
 use crate::extension::ConsoleSink;
 use crate::extension::FunctionEnv;
 use crate::extension::ServeState;
+use crate::extension::SocketIn;
+use crate::extension::SocketOut;
+use crate::extension::SocketPort;
 use crate::extension::TmpDir;
 use crate::limits::Limit;
 use crate::limits::Meter;
@@ -71,14 +76,25 @@ pub struct InvokeRequest {
 /// without that mark means the body was cut.
 pub type BodyChunks = mpsc::Receiver<Option<Vec<u8>>>;
 
+/// Host ends of the `WebSocket` of an upgraded invocation: `events` feeds
+/// it and `out` yields what it sends, and ends once the invocation does.
+#[derive(Debug)]
+pub struct SocketEnds {
+    pub events: mpsc::UnboundedSender<SocketIn>,
+    pub out: mpsc::UnboundedReceiver<SocketOut>,
+}
+
 /// Response returned by the function: its whole `body`, or, if its body is
 /// a `ReadableStream`, an empty `body` and the `stream` that `finish` feeds.
+/// The response of `Deno.upgradeWebSocket` has status 101 and the `socket`
+/// that `finish` runs.
 #[derive(Debug)]
 pub struct InvokeResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub stream: Option<BodyChunks>,
+    pub socket: Option<SocketEnds>,
 }
 
 /// Why an isolate could not boot or answer.
@@ -132,6 +148,7 @@ struct RawResponse {
     headers: Vec<(String, String)>,
     body: Option<serde_v8::JsBuffer>,
     streaming: bool,
+    websocket: bool,
 }
 
 pub struct Isolate {
@@ -294,7 +311,10 @@ impl Isolate {
             .map_err(|()| boot(&format!("invalid entrypoint {entrypoint:?}")))?;
         self.loader.bind(root);
         self.runtime.op_state().borrow_mut().put(FunctionEnv(env));
-        self.runtime.op_state().borrow_mut().put(TmpDir(tmp.clone()));
+        self.runtime
+            .op_state()
+            .borrow_mut()
+            .put(TmpDir(tmp.clone()));
         self.tmp = Some(tmp);
 
         let id = self
@@ -380,16 +400,33 @@ impl Isolate {
             self.runtime.op_state().borrow_mut().try_take::<BodySink>();
             None
         };
+        let socket = raw.websocket.then(|| {
+            let (events, events_rx) = mpsc::unbounded_channel();
+            let (out_tx, out) = mpsc::unbounded_channel();
+            let events_rx = Rc::new(RefCell::new(events_rx));
+            let port = SocketPort {
+                next: Box::new(move || {
+                    let events_rx = events_rx.clone();
+                    let next = std::future::poll_fn(move |cx| events_rx.borrow_mut().poll_recv(cx));
+                    Box::pin(next) as Pin<Box<dyn Future<Output = Option<SocketIn>>>>
+                }),
+                send: Box::new(move |message| out_tx.send(message).is_ok()),
+            };
+            self.runtime.op_state().borrow_mut().put(port);
+            SocketEnds { events, out }
+        });
         Ok(InvokeResponse {
             status: raw.status,
             headers: raw.headers,
             body: raw.body.map(|body| body.to_vec()).unwrap_or_default(),
             stream,
+            socket,
         })
     }
 
-    /// Ends the invocation after `invoke`: sends the streamed body, if any,
-    /// and waits until it and every `EdgeRuntime.waitUntil` promise settle.
+    /// Ends the invocation after `invoke`: sends the streamed body or runs
+    /// the `WebSocket` until it closes, if any, and waits until that and
+    /// every `EdgeRuntime.waitUntil` promise settle.
     pub async fn finish(&mut self) -> Result<(), InvokeError> {
         let raw = self.raw;
         let meter = self.meter.clone();
@@ -408,6 +445,11 @@ impl Isolate {
             .with_event_loop_promise(Box::pin(call), PollEventLoopOptions::default())
             .await;
         self.runtime.op_state().borrow_mut().try_take::<BodySink>();
+        // Closes the connection of the socket, if any.
+        self.runtime
+            .op_state()
+            .borrow_mut()
+            .try_take::<SocketPort>();
         result
             .map(drop)
             .map_err(|e| InvokeError::Function(e.to_string()))

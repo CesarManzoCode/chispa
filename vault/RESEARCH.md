@@ -60,6 +60,9 @@ Leído en el código de v8 150.4.0 **[hecho, fuente]** (`src/isolate.rs`):
 | deno_error (la que fija deno_web con `=`) | 0.7.1 | `bfafd2219b29886a71aecbb3449e462deed1b2c474dc5b12f855f0e58c478931` |
 | http-body-util (cuerpos `Full` y `collect` para hyper) | 0.1.5 | `23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c` |
 | uuid (feature `v4`, ids de invocación) | 1.29.3 | `3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64` |
+| futures-util (features `alloc` y `sink`: `StreamExt::split` y `SinkExt` sobre el WebSocket) | 0.3.34 | `0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc` |
+
+tokio-tungstenite 0.30.0 se usa sin features por defecto y con `handshake`, que arrastra tungstenite 0.30.0 (sha256 `e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22`). APIs leídas en su código **[hecho, fuente]**: `WebSocketStream::from_raw_socket(stream, Role::Server, None)` (async, sin handshake), `tungstenite::handshake::derive_accept_key(&[u8]) -> String`, `Message::{Text(Utf8Bytes), Binary(Bytes), Ping, Pong, Close(Option<CloseFrame>), Frame}`, `CloseFrame { code: CloseCode, reason: Utf8Bytes }` con `From<u16> for CloseCode` y `From<CloseCode> for u16`. En hyper 1.13.0, `hyper::upgrade::on(&mut Request)` devuelve el `OnUpgrade` de la conexión, que solo se resuelve si la conexión se sirve con `http1::Connection::with_upgrades()`.
 
 Un mini sprint puede añadir un crate pequeño que no esté aquí (por ejemplo `uuid` o `base64`) si lo anota en esta tabla con versión y sha256 de crates.io.
 

@@ -21,6 +21,10 @@ import {
   op_chispa_tmp_read,
   op_chispa_tmp_remove,
   op_chispa_tmp_write,
+  op_chispa_ws_close,
+  op_chispa_ws_next,
+  op_chispa_ws_send_binary,
+  op_chispa_ws_send_text,
 } from "ext:core/ops";
 
 const { URL, URLSearchParams } = core.loadExtScript("ext:deno_web/00_url.js");
@@ -29,9 +33,15 @@ const { Console } = core.loadExtScript("ext:deno_web/01_console.js");
 const { DOMException } = core.loadExtScript(
   "ext:deno_web/01_dom_exception.js",
 );
-const { CustomEvent, ErrorEvent, Event, EventTarget } = core.loadExtScript(
-  "ext:deno_web/02_event.js",
-);
+const {
+  CloseEvent,
+  CustomEvent,
+  defineEventHandler,
+  ErrorEvent,
+  Event,
+  EventTarget,
+  MessageEvent,
+} = core.loadExtScript("ext:deno_web/02_event.js");
 const { structuredClone } = core.loadExtScript(
   "ext:deno_web/02_structured_clone.js",
 );
@@ -434,10 +444,21 @@ mixinBody(Request);
 const NULL_BODY_STATUS = [101, 103, 204, 205, 304];
 const REDIRECT_STATUS = [301, 302, 303, 307, 308];
 
+/** Makes the 101 response of `Deno.upgradeWebSocket`. */
+let upgradeResponse;
+
 class Response {
   #status;
   #statusText;
   #headers;
+
+  static {
+    upgradeResponse = () => {
+      const response = new Response(null);
+      response.#status = 101;
+      return response;
+    };
+  }
 
   constructor(body = null, init = {}) {
     init ??= {};
@@ -530,6 +551,163 @@ class Response {
 }
 mixinBody(Response);
 
+// --- WebSocket ---------------------------------------------------------------
+
+/** The socket of each response made by `Deno.upgradeWebSocket`. */
+const upgrades = new WeakMap();
+
+/** Socket of the current response, until `finish` runs it. */
+let upgradedSocket = null;
+
+const CONNECTING = 0;
+const OPEN = 1;
+const CLOSING = 2;
+const CLOSED = 3;
+
+/**
+ * Server side of a WebSocket. The host does the handshake and moves the
+ * frames; this object turns them into `open`, `message` and `close` events
+ * while `finish` runs it.
+ */
+class WebSocket extends EventTarget {
+  #readyState = CONNECTING;
+  #url;
+
+  constructor(url) {
+    super();
+    this.#url = url;
+  }
+
+  get url() {
+    return this.#url;
+  }
+
+  get readyState() {
+    return this.#readyState;
+  }
+
+  get protocol() {
+    return "";
+  }
+
+  get extensions() {
+    return "";
+  }
+
+  get bufferedAmount() {
+    return 0;
+  }
+
+  get binaryType() {
+    return "arraybuffer";
+  }
+
+  send(data) {
+    if (this.#readyState === CONNECTING) {
+      throw new DOMException("WebSocket is not open", "InvalidStateError");
+    }
+    if (this.#readyState !== OPEN) {
+      return;
+    }
+    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+      op_chispa_ws_send_binary(copyBytes(data));
+    } else {
+      op_chispa_ws_send_text(String(data));
+    }
+  }
+
+  close(code = undefined, reason = undefined) {
+    if (code !== undefined) {
+      code = Number(code);
+      if (code !== 1000 && !(code >= 3000 && code <= 4999)) {
+        throw new DOMException(
+          "The close code must be either 1000 or in the range of 3000 to 4999",
+          "InvalidAccessError",
+        );
+      }
+    }
+    reason = reason === undefined ? "" : String(reason);
+    if (encoder.encode(reason).byteLength > 123) {
+      throw new DOMException(
+        "The close reason may not be longer than 123 bytes",
+        "SyntaxError",
+      );
+    }
+    if (this.#readyState === CLOSING || this.#readyState === CLOSED) {
+      return;
+    }
+    this.#readyState = CLOSING;
+    op_chispa_ws_close(code ?? 1000, reason);
+  }
+
+  /** Delivers the host's events until the socket closes. */
+  async run() {
+    while (true) {
+      const event = await op_chispa_ws_next();
+      if (event.kind === "open") {
+        this.#readyState = OPEN;
+        this.dispatchEvent(new Event("open"));
+      } else if (event.kind === "text") {
+        this.dispatchEvent(new MessageEvent("message", { data: event.text }));
+      } else if (event.kind === "binary") {
+        const data = event.binary.buffer.slice(
+          event.binary.byteOffset,
+          event.binary.byteOffset + event.binary.byteLength,
+        );
+        this.dispatchEvent(new MessageEvent("message", { data }));
+      } else {
+        this.#readyState = CLOSED;
+        this.dispatchEvent(
+          new CloseEvent("close", {
+            wasClean: event.code !== 1006,
+            code: event.code,
+            reason: event.reason,
+          }),
+        );
+        return;
+      }
+    }
+  }
+
+  get [Symbol.toStringTag]() {
+    return "WebSocket";
+  }
+}
+for (const [name, value] of Object.entries({ CONNECTING, OPEN, CLOSING, CLOSED })) {
+  Object.defineProperty(WebSocket, name, { value, enumerable: true });
+  Object.defineProperty(WebSocket.prototype, name, { value, enumerable: true });
+}
+for (const name of ["open", "message", "close", "error"]) {
+  defineEventHandler(WebSocket.prototype, name);
+}
+
+function upgradeWebSocket(request) {
+  if (!(request instanceof Request)) {
+    throw new TypeError("Deno.upgradeWebSocket requires a Request");
+  }
+  const upgrade = request.headers.get("upgrade") ?? "";
+  if (upgrade.toLowerCase() !== "websocket") {
+    throw new TypeError(
+      "Invalid Header: 'upgrade' header must contain 'websocket'",
+    );
+  }
+  const connection = request.headers.get("connection") ?? "";
+  if (!connection.toLowerCase().split(",").some((t) => t.trim() === "upgrade")) {
+    throw new TypeError(
+      "Invalid Header: 'connection' header must contain 'Upgrade'",
+    );
+  }
+  if (!request.headers.has("sec-websocket-key")) {
+    throw new TypeError("Invalid Header: 'sec-websocket-key' header must be set");
+  }
+  const url = new URL(request.url);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(url.href);
+  const response = upgradeResponse();
+  upgrades.set(response, socket);
+  return { socket, response };
+}
+
 // --- Deno.serve and the host entry point -----------------------------------
 
 let serveHandler = null;
@@ -553,8 +731,10 @@ function track(promise) {
 /**
  * Called by the host for each invocation with
  * `{ method, url, headers: [[name, value]], body: Uint8Array | null }`.
- * Resolves to `{ status, headers: [[name, value]], body, streaming }`:
- * `body` is a Uint8Array, or null if `streaming`, when `finish` sends it.
+ * Resolves to `{ status, headers: [[name, value]], body, streaming,
+ * websocket }`: `body` is a Uint8Array, or null if `streaming`, when
+ * `finish` sends it; with `websocket` the host upgrades the connection and
+ * `finish` runs the socket.
  */
 async function dispatch(raw) {
   const hasBody = raw.body !== null && raw.method !== "GET" &&
@@ -575,7 +755,15 @@ async function dispatch(raw) {
     headers: headerList(response.headers).map(([name, value]) => [name, value]),
     body: null,
     streaming: false,
+    websocket: false,
   };
+  const socket = upgrades.get(response);
+  if (socket !== undefined) {
+    upgrades.delete(response);
+    upgradedSocket = socket;
+    head.websocket = true;
+    return head;
+  }
   const state = bodies.get(response);
   if (state.stream === null) {
     head.body = await consumeBody(response);
@@ -615,17 +803,23 @@ async function pump(reader) {
 }
 
 /**
- * Called by the host after the response head: sends the streamed body, if
- * any, and resolves once it and every `waitUntil` promise have settled. A
- * failing stream rejects.
+ * Called by the host after the response head: sends the streamed body or
+ * runs the WebSocket, if any, and resolves once that and every `waitUntil`
+ * promise have settled. A failing stream rejects.
  */
 async function finish() {
   const reader = streamReader;
   streamReader = null;
+  const socket = upgradedSocket;
+  upgradedSocket = null;
   const streamed = reader === null ? null : pump(reader);
   if (streamed !== null) {
     // Observed here; awaited below for its error.
     streamed.catch(() => {});
+  }
+  if (socket !== null) {
+    // Its handlers may call `waitUntil` until it closes.
+    await socket.run();
   }
   while (background.size > 0) {
     await Promise.allSettled([...background]);
@@ -718,6 +912,7 @@ const globals = {
   AbortSignal,
   Blob,
   ByteLengthQueuingStrategy,
+  CloseEvent,
   CountQueuingStrategy,
   CustomEvent,
   DOMException,
@@ -726,6 +921,7 @@ const globals = {
   EventTarget,
   File,
   Headers,
+  MessageEvent,
   ReadableByteStreamController,
   ReadableStream,
   ReadableStreamBYOBReader,
@@ -743,6 +939,7 @@ const globals = {
   URL,
   URLPattern,
   URLSearchParams,
+  WebSocket,
   WritableStream,
   WritableStreamDefaultController,
   WritableStreamDefaultWriter,
@@ -762,7 +959,7 @@ for (const name of Object.keys(globals)) {
 defineGlobal("__chispaFinalize", () => {
   delete globalThis.__chispaFinalize;
   delete globalThis.__bootstrap;
-  defineGlobal("Deno", { serve, env });
+  defineGlobal("Deno", { serve, env, upgradeWebSocket });
   defineGlobal("EdgeRuntime", edgeRuntime);
   defineGlobal("Chispa", { tmp });
 });

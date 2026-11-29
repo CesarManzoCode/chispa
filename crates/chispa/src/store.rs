@@ -32,6 +32,8 @@ pub struct Version {
     pub entrypoint: String,
     pub env: HashMap<String, String>,
     pub limits: Limits,
+    /// `schedule.interval_ms` of `function.json`, if scheduled.
+    pub schedule_ms: Option<u64>,
     drain: Mutex<Drain>,
 }
 
@@ -91,7 +93,19 @@ struct Manifest {
     env: HashMap<String, String>,
     #[serde(default)]
     limits: Limits,
+    #[serde(default)]
+    schedule: Option<Schedule>,
 }
+
+/// `schedule` of `function.json`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Schedule {
+    interval_ms: u64,
+}
+
+/// Shortest `schedule.interval_ms` accepted (vault/CONTRACT.md §2).
+pub const MIN_INTERVAL_MS: u64 = 100;
 
 /// A deployed function: its live version and the permits that cap how many
 /// of its invocations run at once (`max_isolates_per_function`); the rest
@@ -155,6 +169,11 @@ impl Store {
             .cloned()
     }
 
+    /// `(project, function)` of every deployed function.
+    pub fn names(&self) -> Vec<(String, String)> {
+        self.functions.read().unwrap().keys().cloned().collect()
+    }
+
     /// Writes `files` as version `n+1` of `project/function`, makes it the
     /// live version and returns `n+1`, plus the version it replaced if that
     /// one had nothing in flight and is drained already. Deploys run one at
@@ -177,6 +196,15 @@ impl Store {
             serde_json::from_str(manifest).map_err(|e| format!("function.json: {e}"))?;
         check_path(&manifest.entrypoint).map_err(|e| format!("entrypoint: {e}"))?;
         manifest.limits.check()?;
+        if manifest
+            .schedule
+            .as_ref()
+            .is_some_and(|s| s.interval_ms < MIN_INTERVAL_MS)
+        {
+            return Err(format!(
+                "schedule.interval_ms must be at least {MIN_INTERVAL_MS}"
+            ));
+        }
         if !files.contains_key(&manifest.entrypoint) {
             return Err(format!("entrypoint {:?} is missing", manifest.entrypoint));
         }
@@ -264,6 +292,7 @@ fn load_version(project: &str, function: &str, number: u64, dir: &Path) -> io::R
         entrypoint: manifest.entrypoint,
         env: manifest.env,
         limits: manifest.limits,
+        schedule_ms: manifest.schedule.map(|s| s.interval_ms),
         drain: Mutex::default(),
     })
 }

@@ -252,8 +252,7 @@ impl Workers {
         worker.active.fetch_add(1, Ordering::Relaxed);
         drop(dispatch);
         let active = worker.active.clone();
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(version.limits.wall_ms);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(version.limits.wall_ms);
         let control = Arc::new(Mutex::new(Control::default()));
         let (head, response) = oneshot::channel();
         let (reply, outcome) = oneshot::channel();
