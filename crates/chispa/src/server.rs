@@ -33,6 +33,12 @@
 //! With `inspect` in the configuration it also starts the DevTools
 //! inspector of src/inspector.rs, whose sessions join the isolate of that
 //! function.
+//!
+//! A function with `tier: "microvm"` runs in its Firecracker VM
+//! (src/microvm.rs) instead of a worker: the same admission, JWT check,
+//! `x-chispa-*` headers and logs, with the request relayed over vsock.
+//! Inside the VM, `Guest` serves the same public handler over vsock to
+//! the one function the host sent it (src/guest.rs).
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -70,6 +76,8 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
@@ -91,6 +99,7 @@ use crate::isolate::InvokeRequest;
 use crate::isolate::InvokeResponse;
 use crate::isolate::SocketEnds;
 use crate::limits::Limits;
+use crate::microvm::MicroVms;
 use crate::redact::JsonlLog;
 use crate::redact::Redactor;
 use crate::routes::RouteSpec;
@@ -98,10 +107,13 @@ use crate::routes::RouteTable;
 use crate::secrets::Secrets;
 use crate::store::Function;
 use crate::store::Store;
+use crate::store::Tier;
 use crate::store::Version;
+use crate::store::VersionKey;
 use crate::store::check_name;
 use crate::telemetry::Exporter;
 use crate::telemetry::InvocationRecord;
+use crate::worker::Invocation;
 use crate::worker::Outcome;
 use crate::worker::Workers;
 
@@ -152,11 +164,16 @@ pub struct Running {
     /// The DevTools inspector, if `inspect` is set.
     pub inspect: Option<SocketAddr>,
     exporter: Option<Arc<Exporter>>,
+    microvms: Option<Arc<MicroVms>>,
 }
 
 impl Running {
-    /// Sends the OTLP batch still pending; called when the server stops.
+    /// Stops every microVM and sends the OTLP batch still pending; called
+    /// when the server stops.
     pub async fn shutdown(&self) {
+        if let Some(microvms) = &self.microvms {
+            microvms.stop(None).await;
+        }
         if let Some(exporter) = &self.exporter {
             exporter.flush().await;
         }
@@ -174,6 +191,10 @@ struct State {
     invocations: JsonlLog,
     exporter: Option<Arc<Exporter>>,
     alerts: Option<Arc<Alerts>>,
+    /// The VMs of `tier: "microvm"` functions, if `microvm` is configured.
+    microvms: Option<Arc<MicroVms>>,
+    /// Inside a microVM: every request goes to the one deployed function.
+    guest: bool,
     public: SocketAddr,
 }
 
@@ -181,6 +202,54 @@ struct State {
 /// and returns once both accept connections. Must run inside a
 /// multi-threaded tokio runtime, which keeps serving afterwards.
 pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
+    let public_listener = TcpListener::bind(&config.listen).await?;
+    let admin_listener = TcpListener::bind(&config.admin_listen).await?;
+    let public = public_listener.local_addr()?;
+    let admin = admin_listener.local_addr()?;
+    let state = open_state(config, data, public, false)?;
+    for (project, function) in state.store.names() {
+        ensure_schedule(&state, &project, &function);
+    }
+    let inspect = match &config.inspect {
+        Some(inspect) => {
+            let (project, function) = (inspect.project.clone(), inspect.function.clone());
+            let state = state.clone();
+            // The isolate gets the heap of the live version, if deployed.
+            let open: OpenSession = Box::new(move |proxy: InspectorSessionProxy| {
+                let memory_mb = match state.store.get(&project, &function) {
+                    Some(target) => target.current.load().limits.memory_mb,
+                    None => Limits::default().memory_mb,
+                };
+                state.workers.open_session(proxy, memory_mb)
+            });
+            Some(
+                crate::inspector::start(&inspect.listen, &inspect.project, &inspect.function, open)
+                    .await?,
+            )
+        }
+        None => None,
+    };
+    let exporter = state.exporter.clone();
+    let microvms = state.microvms.clone();
+    tokio::spawn(accept(public_listener, state.clone(), Side::Public));
+    tokio::spawn(accept(admin_listener, state, Side::Admin));
+    Ok(Running {
+        public,
+        admin,
+        inspect,
+        exporter,
+        microvms,
+    })
+}
+
+/// The state of a server whose public address is `public`; `guest` inside
+/// a microVM.
+fn open_state(
+    config: &Config,
+    data: &Path,
+    public: SocketAddr,
+    guest: bool,
+) -> io::Result<Arc<State>> {
     let store = Store::open(data, config.max_isolates_per_function)?;
     let routes = RouteTable::open(data)?;
     let secrets = Arc::new(Secrets::open(data)?);
@@ -210,13 +279,12 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
             redactor.clone(),
         )?)
     };
+    let microvms = match &config.microvm {
+        Some(microvm) => Some(Arc::new(MicroVms::open(microvm, data)?)),
+        None => None,
+    };
 
-    let public_listener = TcpListener::bind(&config.listen).await?;
-    let admin_listener = TcpListener::bind(&config.admin_listen).await?;
-    let public = public_listener.local_addr()?;
-    let admin = admin_listener.local_addr()?;
-
-    let state = Arc::new(State {
+    Ok(Arc::new(State {
         store,
         routes,
         schedules: Mutex::default(),
@@ -235,71 +303,74 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
         secrets,
         redactor,
         invocations,
-        exporter: exporter.clone(),
-        alerts,
-        public,
-    });
-    for (project, function) in state.store.names() {
-        ensure_schedule(&state, &project, &function);
-    }
-    let inspect = match &config.inspect {
-        Some(inspect) => {
-            let (project, function) = (inspect.project.clone(), inspect.function.clone());
-            let state = state.clone();
-            // The isolate gets the heap of the live version, if deployed.
-            let open: OpenSession = Box::new(move |proxy: InspectorSessionProxy| {
-                let memory_mb = match state.store.get(&project, &function) {
-                    Some(target) => target.current.load().limits.memory_mb,
-                    None => Limits::default().memory_mb,
-                };
-                state.workers.open_session(proxy, memory_mb)
-            });
-            Some(
-                crate::inspector::start(&inspect.listen, &inspect.project, &inspect.function, open)
-                    .await?,
-            )
-        }
-        None => None,
-    };
-    tokio::spawn(accept(public_listener, state.clone(), false));
-    tokio::spawn(accept(admin_listener, state, true));
-    Ok(Running {
-        public,
-        admin,
-        inspect,
         exporter,
-    })
+        alerts,
+        microvms,
+        guest,
+        public,
+    }))
 }
 
-async fn accept(listener: TcpListener, state: Arc<State>, admin: bool) {
-    loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(error) => {
-                eprintln!("chispa: accept: {error}");
-                continue;
-            }
-        };
-        let state = state.clone();
-        tokio::spawn(async move {
-            let service = service_fn(move |request| {
-                let state = state.clone();
-                async move {
-                    let response = if admin {
-                        serve_admin(&state, request).await
-                    } else {
-                        serve_public(state, request).await
-                    };
-                    Ok::<_, Infallible>(response)
-                }
-            });
-            // A client that goes away mid-request is not an error of ours.
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .with_upgrades()
-                .await;
-        });
+/// The isolate tier inside a microVM (src/guest.rs): `PUT /_guest/function`
+/// and the invocations of that function, over any connection.
+pub struct Guest(Arc<State>);
+
+impl Guest {
+    /// Loads the store under `data` and starts the workers. Must run inside
+    /// a multi-threaded tokio runtime.
+    pub fn open(config: &Config, data: &Path) -> io::Result<Guest> {
+        let public = SocketAddr::from(([127, 0, 0, 1], 0));
+        Ok(Guest(open_state(config, data, public, true)?))
     }
+
+    /// Serves HTTP/1.1 on `io` in a task of its own.
+    pub fn serve<I>(&self, io: I)
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        serve_connection(io, self.0.clone(), Side::Guest);
+    }
+}
+
+/// Which handler a connection gets.
+#[derive(Clone, Copy)]
+enum Side {
+    Public,
+    Admin,
+    Guest,
+}
+
+async fn accept(listener: TcpListener, state: Arc<State>, side: Side) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => serve_connection(stream, state.clone(), side),
+            Err(error) => eprintln!("chispa: accept: {error}"),
+        }
+    }
+}
+
+fn serve_connection<I>(io: I, state: Arc<State>, side: Side)
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let service = service_fn(move |request| {
+            let state = state.clone();
+            async move {
+                let response = match side {
+                    Side::Public => serve_public(state, request).await,
+                    Side::Admin => serve_admin(&state, request).await,
+                    Side::Guest => serve_guest(state, request).await,
+                };
+                Ok::<_, Infallible>(response)
+            }
+        });
+        // A client that goes away mid-request is not an error of ours.
+        let _ = http1::Builder::new()
+            .serve_connection(TokioIo::new(io), service)
+            .with_upgrades()
+            .await;
+    });
 }
 
 fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
@@ -332,7 +403,15 @@ struct Upgrade {
 }
 
 async fn serve_public(state: Arc<State>, mut request: Request<Incoming>) -> Response<Body> {
-    let invocation_id = uuid::Uuid::new_v4().to_string();
+    // Inside a microVM the host already chose the function, checked the
+    // JWT, set the route parameters and named the invocation.
+    let guest = state.guest;
+    let invocation_id = request
+        .headers()
+        .get("x-chispa-invocation-id")
+        .and_then(|id| id.to_str().ok())
+        .filter(|_| guest)
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
     let path = request.uri().path().to_string();
     let after_slash = path.strip_prefix('/').unwrap_or(&path);
     let (project, rest) = match after_slash.find('/') {
@@ -340,8 +419,15 @@ async fn serve_public(state: Arc<State>, mut request: Request<Incoming>) -> Resp
         None => (after_slash, "/"),
     };
     let first = rest[1..].split('/').next().unwrap_or("");
-    let (target, params) = match state.store.get(project, first) {
+    let found = if guest {
+        let names = state.store.names();
+        names.first().and_then(|(p, f)| state.store.get(p, f))
+    } else {
+        state.store.get(project, first)
+    };
+    let (target, params) = match found {
         Some(target) => (Some(target), None),
+        None if guest => (None, None),
         None => match state.routes.get(project) {
             Some(routes) => match routes.find(rest) {
                 Some((function, params)) => (state.store.get(project, function), Some(params)),
@@ -377,7 +463,9 @@ async fn serve_public(state: Arc<State>, mut request: Request<Incoming>) -> Resp
     let mut headers: Vec<(String, String)> = parts
         .headers
         .iter()
-        .filter(|(name, _)| name.as_str() != ROUTE_PARAMS && name.as_str() != CLAIMS_HEADER)
+        .filter(|(name, _)| {
+            guest || (name.as_str() != ROUTE_PARAMS && name.as_str() != CLAIMS_HEADER)
+        })
         .map(|(name, value)| {
             let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
             (name.as_str().to_string(), value)
@@ -402,7 +490,7 @@ async fn serve_public(state: Arc<State>, mut request: Request<Incoming>) -> Resp
         invocation_id,
         invoke_request,
         upgrade,
-        true,
+        !guest,
     )
     .await
     .0
@@ -470,10 +558,22 @@ async fn call(
         }
     }
     let permit = target.permits.clone().acquire_owned().await;
-    let invocation = state
-        .workers
-        .invoke(version.clone(), invocation_id.clone(), request)
-        .await;
+    let invocation = match (version.tier, &state.microvms) {
+        (Tier::Isolate, _) => {
+            state
+                .workers
+                .invoke(version.clone(), invocation_id.clone(), request)
+                .await
+        }
+        (Tier::Microvm, Some(microvms)) => {
+            microvms
+                .invoke(&state.secrets, version.clone(), &invocation_id, request)
+                .await
+        }
+        (Tier::Microvm, None) => Invocation::failed(InvokeError::MicrovmUnavailable(
+            "no microvm configuration".into(),
+        )),
+    };
 
     let (mut response, ended) = match invocation.response {
         Some(invoked) => {
@@ -506,6 +606,8 @@ async fn call(
                 InvokeError::Limit(limit) => StatusCode::from_u16(limit.status())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 InvokeError::InvalidJwt => StatusCode::UNAUTHORIZED,
+                InvokeError::MicrovmUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+                InvokeError::MicrovmCrashed(_) => StatusCode::BAD_GATEWAY,
             };
             let response = error_response(status, error.outcome());
             outcome.result = Err(error);
@@ -775,8 +877,16 @@ struct Admitted {
 impl Drop for Admitted {
     fn drop(&mut self) {
         if self.version.leave() {
-            self.state.workers.drain(&self.version.key());
+            drain(&self.state, &self.version.key());
         }
+    }
+}
+
+/// Destroys the free isolates and stops the microVM of a drained version.
+fn drain(state: &State, key: &VersionKey) {
+    state.workers.drain(key);
+    if let Some(microvms) = &state.microvms {
+        microvms.drain(key);
     }
 }
 
@@ -834,7 +944,7 @@ async fn serve_admin(state: &Arc<State>, request: Request<Incoming>) -> Response
                 // The new version is live already: later requests get it.
                 Ok((version, drained)) => {
                     if let Some(old) = drained {
-                        state.workers.drain(&old.key());
+                        drain(state, &old.key());
                     }
                     ensure_schedule(state, project, function);
                     json_response(StatusCode::OK, json!({ "version": version }))
@@ -863,8 +973,12 @@ async fn serve_admin(state: &Arc<State>, request: Request<Incoming>) -> Response
             if let Err(message) = state.secrets.set(project, values) {
                 return admin_error(StatusCode::BAD_REQUEST, &message);
             }
-            // Free isolates still hold the old secrets.
+            // Free isolates and running microVMs still hold the old
+            // secrets.
             state.workers.recycle(Some(project)).await;
+            if let Some(microvms) = &state.microvms {
+                microvms.stop(Some(project)).await;
+            }
             let mut response = Response::new(full(Bytes::new()));
             *response.status_mut() = StatusCode::NO_CONTENT;
             response
@@ -888,6 +1002,59 @@ async fn serve_admin(state: &Arc<State>, request: Request<Incoming>) -> Response
             json_response(StatusCode::OK, json!({ "destroyed": destroyed }))
         }
         _ => json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" })),
+    }
+}
+
+// --- Guest -------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct GuestFunction {
+    project: String,
+    function: String,
+    files: BTreeMap<String, String>,
+    secrets: BTreeMap<String, String>,
+}
+
+/// Inside a microVM: `PUT /_guest/function` installs the function the host
+/// sends, with its project secrets; anything else is an invocation of it.
+async fn serve_guest(state: Arc<State>, request: Request<Incoming>) -> Response<Body> {
+    if request.method() != Method::PUT || request.uri().path() != crate::guest::FUNCTION_PATH {
+        return serve_public(state, request).await;
+    }
+    let body = match request.into_body().collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(_) => return admin_error(StatusCode::BAD_REQUEST, "unreadable body"),
+    };
+    // The serde error could quote a secret value: do not echo it.
+    let Ok(mut function) = serde_json::from_slice::<GuestFunction>(&body) else {
+        return admin_error(StatusCode::BAD_REQUEST, "expected a guest function");
+    };
+    if let Err(message) = check_name("project", &function.project) {
+        return admin_error(StatusCode::BAD_REQUEST, &message);
+    }
+    if let Some(manifest) = function.files.get_mut("function.json") {
+        match crate::guest::manifest(manifest) {
+            Ok(rewritten) => *manifest = rewritten,
+            Err(message) => return admin_error(StatusCode::BAD_REQUEST, &message),
+        }
+    }
+    if !function.secrets.is_empty()
+        && let Err(message) = state.secrets.set(&function.project, function.secrets)
+    {
+        return admin_error(StatusCode::BAD_REQUEST, &message);
+    }
+    let deployed = state
+        .store
+        .deploy(&function.project, &function.function, function.files)
+        .await;
+    match deployed {
+        Ok((version, drained)) => {
+            if let Some(old) = drained {
+                drain(&state, &old.key());
+            }
+            json_response(StatusCode::OK, json!({ "version": version }))
+        }
+        Err(message) => admin_error(StatusCode::BAD_REQUEST, &message),
     }
 }
 

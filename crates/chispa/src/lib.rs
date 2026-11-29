@@ -7,7 +7,9 @@
 //! the public and admin HTTP servers, the OTLP export and threshold
 //! alerts of every invocation, outbound `fetch`, JWT verification,
 //! `Chispa.pg`, the local Storage and Realtime of `chispa services`, the
-//! DevTools inspector and `chispa logs`.
+//! DevTools inspector and `chispa logs`. The microvm tier runs the same
+//! functions in Firecracker microVMs: their rootfs, the agent inside them
+//! and the host side that boots them and relays invocations over vsock.
 
 pub mod alerts;
 pub mod auth;
@@ -15,11 +17,14 @@ pub mod client;
 pub mod config;
 pub mod extension;
 pub mod fetch;
+pub mod guest;
+pub mod image;
 pub mod inspector;
 pub mod isolate;
 pub mod limits;
 pub mod loader;
 pub mod logs;
+pub mod microvm;
 pub mod pg;
 pub mod pool;
 pub mod redact;

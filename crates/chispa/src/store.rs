@@ -38,7 +38,18 @@ pub struct Version {
     pub verify_jwt: bool,
     /// `host:port` destinations that `fetch` may reach.
     pub egress: Arc<[String]>,
+    pub tier: Tier,
     drain: Mutex<Drain>,
+}
+
+/// `tier` of `function.json`: where the function runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    #[default]
+    Isolate,
+    /// Inside a Firecracker microVM (src/microvm.rs).
+    Microvm,
 }
 
 /// Invocations in flight of a version and whether it was replaced.
@@ -103,6 +114,8 @@ struct Manifest {
     verify_jwt: bool,
     #[serde(default)]
     egress: Vec<String>,
+    #[serde(default)]
+    tier: Tier,
 }
 
 /// `schedule` of `function.json`.
@@ -306,8 +319,42 @@ fn load_version(project: &str, function: &str, number: u64, dir: &Path) -> io::R
         schedule_ms: manifest.schedule.map(|s| s.interval_ms),
         verify_jwt: manifest.verify_jwt,
         egress: manifest.egress.into(),
+        tier: manifest.tier,
         drain: Mutex::default(),
     })
+}
+
+/// Every file under `root` as text, keyed by its `/`-separated path
+/// relative to `root`: the `files` of a deploy.
+pub fn read_files(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut files = BTreeMap::new();
+    collect_files(root, root, &mut files)?;
+    Ok(files)
+}
+
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if path.is_dir() {
+            collect_files(root, &path, files)?;
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap();
+        let key = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let content =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        files.insert(key, content);
+    }
+    Ok(())
 }
 
 /// Project and function names: 1 to 64 of `[A-Za-z0-9_-]`.

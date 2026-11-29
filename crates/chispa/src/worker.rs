@@ -114,6 +114,20 @@ pub struct Invocation {
     pub outcome: Pin<Box<dyn Future<Output = Outcome> + Send>>,
 }
 
+impl Invocation {
+    /// An invocation that ended with `error` before any response.
+    pub fn failed(error: InvokeError) -> Invocation {
+        Invocation {
+            response: None,
+            outcome: Box::pin(std::future::ready(Outcome {
+                result: Err(error),
+                cpu_ms: 0.0,
+                memory_bytes: 0,
+            })),
+        }
+    }
+}
+
 struct Job {
     version: Arc<Version>,
     invocation_id: String,

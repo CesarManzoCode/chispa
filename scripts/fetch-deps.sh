@@ -60,5 +60,38 @@ smollm2() {
 		5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83 "$file"
 }
 
+# Firecracker v1.18.0 (vault/RESEARCH.md section 3) -> .cache/deps/firecracker
+firecracker() {
+	if [ -x "$deps/firecracker" ]; then
+		return
+	fi
+	local version=v1.18.0
+	local tarball="firecracker-${version}-x86_64.tgz"
+	fetch "https://github.com/firecracker-microvm/firecracker/releases/download/${version}/${tarball}" \
+		1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd "$tarball"
+	local unpacked
+	unpacked="$(mktemp -d "$deps/firecracker.XXXXXX")"
+	tar -xzf "$deps/$tarball" -C "$unpacked"
+	local binary
+	binary="$(find "$unpacked" -type f -name "firecracker-${version}-x86_64" | head -n 1)"
+	if [ -z "$binary" ]; then
+		rm -rf "$unpacked"
+		echo "fetch-deps: no firecracker-${version}-x86_64 inside $tarball" >&2
+		exit 1
+	fi
+	chmod +x "$binary"
+	mv "$binary" "$deps/firecracker"
+	rm -rf "$unpacked"
+}
+
+# Guest kernel vmlinux-6.18.62 from the Firecracker CI artifacts
+# (vault/RESEARCH.md section 3) -> .cache/deps/vmlinux
+vmlinux() {
+	fetch "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62" \
+		a05918a04e7e6a62b09d7ba6a5cc5c192c6b6cf3bbc8a7278906dc93bf066ddc vmlinux
+}
+
 otelcol_contrib
 smollm2
+firecracker
+vmlinux

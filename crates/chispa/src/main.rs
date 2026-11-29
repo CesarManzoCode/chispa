@@ -83,6 +83,22 @@ enum Command {
         #[arg(long)]
         service_key: String,
     },
+    /// Microvm tier tools.
+    Microvm {
+        #[command(subcommand)]
+        command: MicrovmCommand,
+    },
+    /// Runs the agent inside a microVM; also what PID 1 does.
+    Guest,
+}
+
+#[derive(Subcommand)]
+enum MicrovmCommand {
+    /// Builds the guest rootfs, <out>/rootfs.ext4, from this executable.
+    BuildImage {
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -102,6 +118,10 @@ enum SecretsCommand {
 }
 
 fn main() -> ExitCode {
+    // As init of a microVM the kernel passes no subcommand.
+    if std::process::id() == 1 {
+        return report(chispa::guest::run());
+    }
     let result = match Cli::parse().command {
         Command::Serve {
             config,
@@ -135,7 +155,15 @@ fn main() -> ExitCode {
             data,
             service_key,
         } => services(&listen, &data, &service_key),
+        Command::Microvm {
+            command: MicrovmCommand::BuildImage { out },
+        } => chispa::image::build_image(&out).map(|image| println!("built {}", image.display())),
+        Command::Guest => chispa::guest::run(),
     };
+    report(result)
+}
+
+fn report(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -183,7 +211,8 @@ fn serve(config: &Path, data: &Path, inspect: Option<(String, String)>) -> Resul
             running.admin,
             std::process::id()
         );
-        // Serves until SIGTERM or SIGINT, then sends the pending OTLP batch.
+        // Serves until SIGTERM or SIGINT, then stops the microVMs and sends
+        // the pending OTLP batch.
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
@@ -230,8 +259,7 @@ fn logs(data: &Path, filter: Filter, lines: Option<usize>, follow: bool) -> Resu
 }
 
 fn deploy(admin: &str, project: &str, function: &str, dir: &Path) -> Result<(), String> {
-    let mut files = BTreeMap::new();
-    collect_files(dir, dir, &mut files)?;
+    let files = chispa::store::read_files(dir)?;
     let body = serde_json::json!({ "files": files }).to_string();
     let url = format!(
         "{}/_chispa/v1/projects/{project}/functions/{function}",
@@ -277,32 +305,5 @@ fn set_secrets(admin: &str, project: &str, pairs: &[String]) -> Result<(), Strin
     }
     let names: Vec<&str> = secrets.keys().map(String::as_str).collect();
     println!("secrets set {project}: {}", names.join(","));
-    Ok(())
-}
-
-/// Reads every file under `dir` into `files`, keyed by its `/`-separated
-/// path relative to `root`.
-fn collect_files(
-    root: &Path,
-    dir: &Path,
-    files: &mut BTreeMap<String, String>,
-) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        if path.is_dir() {
-            collect_files(root, &path, files)?;
-            continue;
-        }
-        let relative = path.strip_prefix(root).unwrap();
-        let key = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        let content =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        files.insert(key, content);
-    }
     Ok(())
 }

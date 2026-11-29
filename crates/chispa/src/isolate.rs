@@ -123,6 +123,11 @@ pub enum InvokeError {
     /// `verify_jwt` is on and the request has no valid JWT: the function
     /// did not run.
     InvalidJwt,
+    /// A `tier: "microvm"` function without a microvm configuration, without
+    /// `/dev/kvm` or whose VM could not boot.
+    MicrovmUnavailable(String),
+    /// The VM of a `tier: "microvm"` function died during the invocation.
+    MicrovmCrashed(String),
 }
 
 impl InvokeError {
@@ -133,6 +138,8 @@ impl InvokeError {
             InvokeError::Function(_) => "function_error",
             InvokeError::Limit(limit) => limit.code(),
             InvokeError::InvalidJwt => "invalid_jwt",
+            InvokeError::MicrovmUnavailable(_) => "microvm_unavailable",
+            InvokeError::MicrovmCrashed(_) => "microvm_crashed",
         }
     }
 }
@@ -140,7 +147,10 @@ impl InvokeError {
 impl fmt::Display for InvokeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            InvokeError::Boot(message) | InvokeError::Function(message) => {
+            InvokeError::Boot(message)
+            | InvokeError::Function(message)
+            | InvokeError::MicrovmUnavailable(message)
+            | InvokeError::MicrovmCrashed(message) => {
                 write!(f, "{}: {message}", self.outcome())
             }
             InvokeError::Limit(limit) => f.write_str(limit.code()),

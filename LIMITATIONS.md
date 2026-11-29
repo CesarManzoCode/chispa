@@ -42,6 +42,12 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - Sin jailer: Firecracker corre como el usuario, con su filtro seccomp pero sin chroot ni cgroups propios.
 - Sin red en la microVM (sin TAP): las funciones del nivel microVM no pueden hacer `fetch` saliente; todo entra y sale por vsock.
 - Si `/dev/kvm` no está disponible, los criterios de este nivel salen con 77 y no demuestran nada en esa máquina.
+- Las funciones del nivel microVM no tienen WebSockets: el host no reenvía el `Upgrade` y la petición termina en `function_error`.
+- Las líneas de `invocations.jsonl`, spans y métricas del host para una invocación en microVM llevan `cpu_ms` y `memory_bytes` en 0: el invitado los mide, pero solo quedan en su consola. La salida de `console` de esas funciones queda en `<data>/microvm/<vm>/firecracker.log` (redactada por el invitado), no en `console.jsonl`, así que `chispa logs` no la muestra.
+- Un stream de una microVM cortado por un límite dentro de la VM queda en el host como `function_error`, no con el código del límite.
+- Las VMs arrancan de una en una y, mientras una arranca, las demás invocaciones del nivel microVM esperan aunque su VM ya exista. La primera invocación de cada versión paga el arranque completo de la VM.
+- Las rutas de los sockets de cada VM (`<data>/microvm/vm<n>/api.sock`) deben caber en los 107 bytes de un socket Unix: un directorio de datos con una ruta de más de unos 85 bytes deja el nivel sin arrancar.
+- Con `max_vms` VMs ocupadas, una invocación de otra versión responde 503 `microvm_unavailable` en vez de esperar.
 
 ## Integraciones
 

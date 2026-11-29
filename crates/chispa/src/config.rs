@@ -3,6 +3,7 @@
 //! now.
 
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 
@@ -19,6 +20,9 @@ pub struct Config {
     pub snapshot: SnapshotConfig,
     pub otlp: OtlpConfig,
     pub alerts: Vec<AlertRule>,
+    /// Microvm tier (vault/CONTRACT.md §13); without it, functions with
+    /// `tier: "microvm"` answer 503 `microvm_unavailable`.
+    pub microvm: Option<MicrovmConfig>,
     /// DevTools inspector of `--inspect` and `--inspect-function`, never
     /// read from the file.
     #[serde(skip)]
@@ -53,6 +57,34 @@ pub struct PoolConfig {
     pub rss_high_water_mb: u64,
 }
 
+/// Firecracker binary, guest kernel and rootfs of the microvm tier, and the
+/// size and number of its VMs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MicrovmConfig {
+    pub firecracker_bin: PathBuf,
+    pub kernel: PathBuf,
+    pub rootfs: PathBuf,
+    #[serde(default = "default_max_vms")]
+    pub max_vms: usize,
+    #[serde(default = "default_mem_mib")]
+    pub mem_mib: u64,
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u64,
+}
+
+fn default_max_vms() -> usize {
+    3
+}
+
+fn default_mem_mib() -> u64 {
+    256
+}
+
+fn default_vcpus() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SnapshotConfig {
@@ -70,6 +102,7 @@ impl Default for Config {
             snapshot: SnapshotConfig::default(),
             otlp: OtlpConfig::default(),
             alerts: Vec::new(),
+            microvm: None,
             inspect: None,
         }
     }
@@ -102,6 +135,14 @@ impl Config {
         if config.workers == 0 || config.max_isolates_per_function == 0 {
             return Err(format!(
                 "config {}: workers and max_isolates_per_function must be at least 1",
+                path.display()
+            ));
+        }
+        if let Some(microvm) = &config.microvm
+            && (microvm.max_vms == 0 || microvm.mem_mib == 0 || microvm.vcpus == 0)
+        {
+            return Err(format!(
+                "config {}: microvm.max_vms, mem_mib and vcpus must be at least 1",
                 path.display()
             ));
         }
