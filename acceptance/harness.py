@@ -4,7 +4,8 @@ Python 3 standard library only. It builds the release binary if missing,
 picks free ports, runs `chispa serve` with its data directory under
 `target/acceptance/<name>/data/`, deploys functions through the admin API,
 offers a small HTTP client and a minimal WebSocket client, writes JSONL
-artifacts and stops the server on exit.
+artifacts and stops the server on exit. It also runs the local
+OpenTelemetry collector, fetched with `scripts/fetch-deps.sh` if missing.
 """
 
 import atexit
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "target" / "release" / "chispa"
 FUNCTIONS = ROOT / "acceptance" / "functions"
 READY_PREFIX = "chispa listening"
+DEPS = ROOT / ".cache" / "deps"
 
 
 def ensure_binary():
@@ -37,6 +39,16 @@ def ensure_binary():
             check=True,
         )
     return BINARY
+
+
+def ensure_dep(name):
+    """`.cache/deps/<name>`, running `scripts/fetch-deps.sh` if it is missing."""
+    path = DEPS / name
+    if not path.exists():
+        subprocess.run([ROOT / "scripts" / "fetch-deps.sh"], cwd=ROOT, check=True)
+    if not path.exists():
+        raise RuntimeError(f"scripts/fetch-deps.sh did not leave {path}")
+    return path
 
 
 def free_port():
@@ -363,3 +375,109 @@ class Server:
                 f"deploy {project}/{function} failed: {response.status} {response.text()}"
             )
         return response.json()["version"]
+
+
+COLLECTOR_CONFIG = """\
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:{port}
+exporters:
+  file:
+    path: {output}
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [file]
+    metrics:
+      receivers: [otlp]
+      exporters: [file]
+"""
+
+
+class Collector:
+    """OpenTelemetry Collector Contrib with an `otlp` http receiver on a
+    free port and a `file` exporter writing JSON lines to
+    `target/acceptance/<name>/collector.jsonl`. `endpoint` is the value for
+    the `otlp.endpoint` of the chispa configuration."""
+
+    def __init__(self, name, ready_timeout=60):
+        self.dir = artifacts_dir(name)
+        self.output = self.dir / "collector.jsonl"
+        self.port = None
+        self.endpoint = None
+        self.ready_timeout = ready_timeout
+        self.process = None
+        self._log = None
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
+
+    def start(self):
+        binary = ensure_dep("otelcol-contrib")
+        self.output.unlink(missing_ok=True)
+        self.port = free_port()
+        self.endpoint = f"http://127.0.0.1:{self.port}"
+        config_path = self.dir / "collector.yaml"
+        config_path.write_text(
+            COLLECTOR_CONFIG.format(port=self.port, output=json.dumps(str(self.output))),
+            encoding="utf-8",
+        )
+        self._log = open(self.dir / "collector.log", "wb")
+        self.process = subprocess.Popen(
+            [binary, "--config", config_path],
+            cwd=self.dir,
+            stdout=self._log,
+            stderr=subprocess.STDOUT,
+        )
+        atexit.register(self.stop)
+        deadline = time.monotonic() + self.ready_timeout
+        while True:
+            if self.process.poll() is not None:
+                self.stop()
+                raise RuntimeError(
+                    f"otelcol-contrib exited; see {self.dir / 'collector.log'}"
+                )
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                return self
+            except OSError:
+                if time.monotonic() > deadline:
+                    self.stop()
+                    raise RuntimeError("otelcol-contrib did not get ready")
+                time.sleep(0.1)
+
+    def stop(self):
+        """Stops the collector with SIGTERM, which lets it flush its file."""
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        if self._log is not None:
+            self._log.close()
+            self._log = None
+
+    def lines(self):
+        """The JSON lines the collector has written so far; a partly written
+        last line is skipped."""
+        rows = []
+        if not self.output.exists():
+            return rows
+        with open(self.output, encoding="utf-8") as lines:
+            for line in lines:
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+        return rows

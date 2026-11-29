@@ -6,6 +6,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::alerts::AlertRule;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -15,6 +17,16 @@ pub struct Config {
     pub max_isolates_per_function: usize,
     pub pool: PoolConfig,
     pub snapshot: SnapshotConfig,
+    pub otlp: OtlpConfig,
+    pub alerts: Vec<AlertRule>,
+}
+
+/// OTLP export (vault/CONTRACT.md §9): without an endpoint nothing is
+/// exported.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OtlpConfig {
+    pub endpoint: Option<String>,
 }
 
 /// Blank and warm isolate pools (vault/CONTRACT.md §6).
@@ -43,6 +55,8 @@ impl Default for Config {
             max_isolates_per_function: 8,
             pool: PoolConfig::default(),
             snapshot: SnapshotConfig::default(),
+            otlp: OtlpConfig::default(),
+            alerts: Vec::new(),
         }
     }
 }

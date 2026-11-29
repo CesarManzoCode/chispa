@@ -4,8 +4,10 @@
 //! them, the per-invocation limits that terminate them, the worker threads
 //! that own them, the version store, the project secrets and the redaction
 //! of logs, the custom routes and scheduled functions of each project, and
-//! the public and admin HTTP servers.
+//! the public and admin HTTP servers, and the OTLP export and threshold
+//! alerts of every invocation.
 
+pub mod alerts;
 pub mod client;
 pub mod config;
 pub mod extension;
@@ -19,4 +21,5 @@ pub mod schedule;
 pub mod secrets;
 pub mod server;
 pub mod store;
+pub mod telemetry;
 pub mod worker;

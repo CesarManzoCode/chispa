@@ -6,6 +6,8 @@ use std::process::ExitCode;
 use chispa::config::Config;
 use clap::Parser;
 use clap::Subcommand;
+use tokio::signal::unix::SignalKind;
+use tokio::signal::unix::signal;
 
 /// Multi-tenant edge functions runtime on V8 isolates and Firecracker microVMs.
 #[derive(Parser)]
@@ -98,15 +100,27 @@ fn serve(config: &Path, data: &Path) -> Result<(), String> {
         let running = chispa::server::start(&config, data)
             .await
             .map_err(|e| format!("serve: {e}"))?;
+        let mut terminate =
+            signal(SignalKind::terminate()).map_err(|e| format!("signal handler: {e}"))?;
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|e| format!("signal handler: {e}"))?;
         println!(
             "chispa listening public={} admin={} pid={}",
             running.public,
             running.admin,
             std::process::id()
         );
-        // Serves until the process is stopped.
-        std::future::pending::<Result<(), String>>().await
-    })
+        // Serves until SIGTERM or SIGINT, then sends the pending OTLP batch.
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        running.shutdown().await;
+        Ok::<(), String>(())
+    })?;
+    // In-flight invocations and their blocking tasks are abandoned.
+    runtime.shutdown_background();
+    Ok(())
 }
 
 fn deploy(admin: &str, project: &str, function: &str, dir: &Path) -> Result<(), String> {

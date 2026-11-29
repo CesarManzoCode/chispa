@@ -20,6 +20,9 @@
 //! (vault/CONTRACT.md §4 and §8). Its `invocations.jsonl` line is written
 //! once the invocation ends, after the stream and the background tasks.
 //!
+//! Every ended invocation is also queued for OTLP export (src/telemetry.rs)
+//! and added to the alert windows (src/alerts.rs).
+//!
 //! Every log line and every error message about a function goes through
 //! the `Redactor` of src/redact.rs before it leaves the process.
 
@@ -66,6 +69,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
+use crate::alerts::Alerts;
 use crate::config::Config;
 use crate::extension::SocketIn;
 use crate::extension::SocketOut;
@@ -83,6 +87,8 @@ use crate::store::Function;
 use crate::store::Store;
 use crate::store::Version;
 use crate::store::check_name;
+use crate::telemetry::Exporter;
+use crate::telemetry::InvocationRecord;
 use crate::worker::Outcome;
 use crate::worker::Workers;
 
@@ -130,6 +136,16 @@ impl hyper::body::Body for Streamed {
 pub struct Running {
     pub public: SocketAddr,
     pub admin: SocketAddr,
+    exporter: Option<Arc<Exporter>>,
+}
+
+impl Running {
+    /// Sends the OTLP batch still pending; called when the server stops.
+    pub async fn shutdown(&self) {
+        if let Some(exporter) = &self.exporter {
+            exporter.flush().await;
+        }
+    }
 }
 
 struct State {
@@ -141,6 +157,8 @@ struct State {
     secrets: Arc<Secrets>,
     redactor: Arc<Redactor>,
     invocations: JsonlLog,
+    exporter: Option<Arc<Exporter>>,
+    alerts: Option<Arc<Alerts>>,
     public: SocketAddr,
 }
 
@@ -162,6 +180,22 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
         redactor.clone(),
     )?);
 
+    let exporter = config
+        .otlp
+        .endpoint
+        .as_deref()
+        .filter(|endpoint| !endpoint.is_empty())
+        .map(|endpoint| Exporter::start(endpoint, redactor.clone()));
+    let alerts = if config.alerts.is_empty() {
+        None
+    } else {
+        Some(Alerts::start(
+            config.alerts.clone(),
+            &data.join("logs"),
+            redactor.clone(),
+        )?)
+    };
+
     let public_listener = TcpListener::bind(&config.listen).await?;
     let admin_listener = TcpListener::bind(&config.admin_listen).await?;
     let public = public_listener.local_addr()?;
@@ -182,6 +216,8 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
         secrets,
         redactor,
         invocations,
+        exporter: exporter.clone(),
+        alerts,
         public,
     });
     for (project, function) in state.store.names() {
@@ -189,7 +225,11 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
     }
     tokio::spawn(accept(public_listener, state.clone(), false));
     tokio::spawn(accept(admin_listener, state, true));
-    Ok(Running { public, admin })
+    Ok(Running {
+        public,
+        admin,
+        exporter,
+    })
 }
 
 async fn accept(listener: TcpListener, state: Arc<State>, admin: bool) {
@@ -581,7 +621,8 @@ async fn fire(state: &Arc<State>, target: &Function, project: &str, function: &s
 }
 
 /// Writes the `invocations.jsonl` line of an ended invocation, and its error,
-/// redacted, to stderr.
+/// redacted, to stderr; queues its span and metric point and adds it to the
+/// alert windows.
 fn record(
     state: &State,
     version: &Version,
@@ -590,7 +631,9 @@ fn record(
     started: Instant,
     outcome: &Outcome,
 ) {
-    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let elapsed = started.elapsed();
+    let end = SystemTime::now();
+    let duration_ms = elapsed.as_secs_f64() * 1000.0;
     let outcome_name = match &outcome.result {
         Ok(()) => "ok",
         Err(error) => {
@@ -604,7 +647,7 @@ fn record(
         }
     };
     let line = json!({
-        "ts": rfc3339(SystemTime::now()),
+        "ts": rfc3339(end),
         "project": version.project,
         "function": version.function,
         "version": version.number,
@@ -616,6 +659,28 @@ fn record(
         "memory_bytes": outcome.memory_bytes,
     });
     state.invocations.append(&version.project, line);
+    if let Some(exporter) = &state.exporter {
+        exporter.record(&InvocationRecord {
+            project: version.project.clone(),
+            function: version.function.clone(),
+            version: version.number,
+            invocation_id: invocation_id.to_string(),
+            duration_ms,
+            cpu_ms: outcome.cpu_ms,
+            memory_bytes: outcome.memory_bytes as u64,
+            outcome: outcome_name,
+            start: end - elapsed,
+            end,
+        });
+    }
+    if let Some(alerts) = &state.alerts {
+        alerts.observe(
+            &version.project,
+            &version.function,
+            duration_ms,
+            outcome_name,
+        );
+    }
 }
 
 /// An invocation in flight on its version; dropping it ends the invocation

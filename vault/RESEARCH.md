@@ -79,6 +79,7 @@ Un mini sprint puede añadir un crate pequeño que no esté aquí (por ejemplo `
 
 - **OpenTelemetry Collector Contrib v0.166.0**, commit `d104c3ca0d4086782b1fc6a23c34df1fe6cc2497`, `otelcol-contrib_0.166.0_linux_amd64.tar.gz`, sha256 `928cb39c115d428c53211818b7e33cd8b26810b8896dc74e0bd13b8d1457c391` (coincide con el `.sha256` del release). Componentes confirmados con `otelcol-contrib components`: receptor `otlp`, exportadores `file` y `debug`.
 - **[hecho, local]** Con receptor `otlp.protocols.http.endpoint` y exportador `file.path`, un `POST /v1/traces` y un `POST /v1/metrics` en OTLP JSON respondieron 200 `{"partialSuccess":{}}` y produjeron dos líneas JSON (`resourceSpans`, `resourceMetrics`). RSS 217 MB.
+- Descarga (`scripts/fetch-deps.sh`): `https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_linux_amd64.tar.gz` y arranque con `otelcol-contrib --config <archivo>` **[hipótesis]**: es la forma de URL y la bandera de los releases del colector, no comprobadas en esta máquina en k2-03; el script busca el binario dentro del tarball en vez de suponer su ruta.
 - Codificación OTLP/HTTP JSON: especificación OTLP (https://opentelemetry.io/docs/specs/otlp/), con `traceId` y `spanId` en hex y enteros de 64 bits como string.
 
 ## 5. Supabase (referencia de comportamiento)

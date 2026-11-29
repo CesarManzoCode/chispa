@@ -27,6 +27,9 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - Una invocación con WebSocket ocupa su isolate mientras el socket esté abierto y queda sujeta al reloj de pared de la función (150 s por defecto): un socket más largo se corta.
 - Las funciones programadas no recuperan los ticks perdidos y el intervalo nuevo de un despliegue se aplica tras la espera en curso; la cabecera `x-chispa-trigger` no se borra de las peticiones del cliente, así que una función no puede distinguir por ella una ejecución programada de una petición que la falsifique.
 - Los parámetros de las rutas propias llegan sin decodificar `%xx`.
+- La exportación OTLP no reintenta: si el colector no responde, ese lote de spans y métricas se pierde (queda una línea en stderr). El cliente no tiene tiempo de espera, así que un colector colgado detiene los envíos siguientes y el vaciado al apagar.
+- Las invocaciones en curso al recibir SIGTERM o SIGINT no se exportan ni se registran: el proceso sale tras vaciar el lote pendiente.
+- Las alertas solo se escriben en `alerts.jsonl`; no hay notificación a ningún servicio. Una función con menos invocaciones que `min_invocations` en la ventana nunca dispara.
 
 ## Nivel microVM
 
