@@ -13,8 +13,8 @@ another, `secrets_scan.py` last so that it scans the artifacts of all the
 others. A thread samples every 100 ms the sum of `VmRSS` of the whole
 process tree of this script. The output of each script goes to
 `target/acceptance/suite/<script>.log`. Writes `rss.json` with
-`{"netns", "cap_bytes", "peak_bytes", "samples": [{"t","bytes","script"}],
-"scripts": {name: exit code}}` (`null` if the script did not end within
+`{"netns", "cap_bytes", "peak_bytes", "samples": [bytes], "scripts":
+{stem: exit code}}` (`null` if the script did not end within
 `TIMEOUT_S`) and exits 0 only if `netns` is true, every script exited 0
 (or 77 the `microvm_*` ones when `/dev/kvm` is missing) and the peak is
 not above the cap.
@@ -25,7 +25,6 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import harness
@@ -104,30 +103,22 @@ def inner():
         scripts.append(LAST)
     codes = {}
     samples = []
-    current = [None]
     done = threading.Event()
-    start = time.monotonic()
 
     def sample():
         while not done.is_set():
-            samples.append(
-                {
-                    "t": round(time.monotonic() - start, 3),
-                    "bytes": tree_rss(os.getpid()),
-                    "script": current[0],
-                }
-            )
+            samples.append(tree_rss(os.getpid()))
             done.wait(SAMPLE_S)
 
     sampler = threading.Thread(target=sample)
     sampler.start()
     if netns:
         for script in scripts:
-            current[0] = script
+            name = Path(script).stem
             print(f"{NAME}: running {script}", flush=True)
-            with open(out / f"{Path(script).stem}.log", "wb") as log:
+            with open(out / f"{name}.log", "wb") as log:
                 try:
-                    codes[script] = subprocess.run(
+                    codes[name] = subprocess.run(
                         [sys.executable, harness.ROOT / "acceptance" / script],
                         cwd=harness.ROOT,
                         stdout=log,
@@ -135,12 +126,12 @@ def inner():
                         timeout=TIMEOUT_S,
                     ).returncode
                 except subprocess.TimeoutExpired:
-                    codes[script] = None
-            print(f"{NAME}: {script} exited {codes[script]}", flush=True)
+                    codes[name] = None
+            print(f"{NAME}: {script} exited {codes[name]}", flush=True)
     done.set()
     sampler.join()
 
-    peak = max((row["bytes"] for row in samples), default=0)
+    peak = max(samples, default=0)
     harness.write_json(
         out / "rss.json",
         {

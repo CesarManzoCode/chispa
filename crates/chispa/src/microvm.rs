@@ -994,7 +994,10 @@ mod tests {
 
     #[test]
     fn maps_the_guest_error_header_to_its_error() {
-        assert!(matches!(guest_error("boot_error"), Some(InvokeError::Boot(_))));
+        assert!(matches!(
+            guest_error("boot_error"),
+            Some(InvokeError::Boot(_))
+        ));
         assert!(matches!(
             guest_error("function_error"),
             Some(InvokeError::Function(_))
