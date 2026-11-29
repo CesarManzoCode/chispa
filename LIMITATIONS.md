@@ -45,9 +45,11 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - Las funciones del nivel microVM no tienen WebSockets: el host no reenvía el `Upgrade` y la petición termina en `function_error`.
 - Las líneas de `invocations.jsonl`, spans y métricas del host para una invocación en microVM llevan `cpu_ms` y `memory_bytes` en 0: el invitado los mide, pero solo quedan en su consola. La salida de `console` de esas funciones queda en `<data>/microvm/<vm>/firecracker.log` (redactada por el invitado), no en `console.jsonl`, así que `chispa logs` no la muestra.
 - Un stream de una microVM cortado por un límite dentro de la VM queda en el host como `function_error`, no con el código del límite.
-- Las VMs arrancan de una en una y, mientras una arranca, las demás invocaciones del nivel microVM esperan aunque su VM ya exista. La primera invocación de cada versión paga el arranque completo de la VM.
+- Las VMs arrancan o se restauran de una en una y, mientras una arranca, las demás invocaciones del nivel microVM esperan aunque su VM ya exista. La primera VM del servidor paga el arranque completo y el snapshot; las siguientes se restauran, pero cada una paga aún la carga de su función.
+- Todas las VMs restauradas salen del mismo snapshot, y la primera VM sigue corriendo después de crearlo: comparten el estado del invitado en ese instante (entropía del kernel, semillas de números aleatorios de V8 ya inicializado). Firecracker considera inseguro reanudar el mismo estado más de una vez; no se renueva ninguna semilla tras el restore. El reloj de pared del invitado continúa desde el momento del snapshot y el host no lo corrige, así que `Date.now()` en una VM restaurada va atrasado.
+- El snapshot se toma una vez por servidor (se borra al arrancar) y, si su creación falla, la VM no arranca y la invocación responde 503 `microvm_unavailable`.
+- Una invocación que espera VM con `max_vms` VMs ocupadas no tiene plazo: espera hasta que una quede libre.
 - Las rutas de los sockets de cada VM (`<data>/microvm/vm<n>/api.sock`) deben caber en los 107 bytes de un socket Unix: un directorio de datos con una ruta de más de unos 85 bytes deja el nivel sin arrancar.
-- Con `max_vms` VMs ocupadas, una invocación de otra versión responde 503 `microvm_unavailable` en vez de esperar.
 
 ## Integraciones
 

@@ -11,13 +11,21 @@
 //! it gets the files, the env and the project secrets of the function, and
 //! every invocation is an HTTP/1.1 request on a new vsock connection.
 //!
-//! At most `microvm.max_vms` run at once; booting one more stops the least
-//! recently used idle VM, and if none is idle the invocation is
-//! `microvm_unavailable`. A VM whose Firecracker exits on its own is
-//! `crashed`: it is discarded, and so is one whose connection fails before
-//! the response (`microvm_crashed`); the next invocation boots another. A
-//! drained version, a change of the project secrets and the server shutdown
-//! stop VMs. Every boot, stop and crash is a line of
+//! The first VM of the server is booted that way and, once its guest
+//! listens and before it gets any function, paused (`PATCH /vm`), saved as
+//! a `Full` snapshot in `<data>/microvm/snapshot/` (`PUT /snapshot/create`)
+//! and resumed. Every later VM is a Firecracker without configuration that
+//! loads that snapshot (`PUT /snapshot/load` with `resume_vm` and its own
+//! vsock `uds_path`) and then gets its function.
+//!
+//! At most `microvm.max_vms` run at once; starting one more stops the least
+//! recently used idle VM, and if none is idle the invocation waits until
+//! one is. A VM whose Firecracker exits on its own is `crashed`: it is
+//! discarded, and so is one whose connection fails before the response
+//! (`microvm_crashed`); the next invocation restores another. A drained
+//! version, a change of the project secrets, `POST
+//! /_chispa/v1/microvm/recycle` and the server shutdown stop VMs. Every
+//! boot, snapshot, restore, stop and crash is a line of
 //! `<data>/microvm/events.jsonl`.
 
 use std::collections::HashMap;
@@ -30,6 +38,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -39,6 +48,7 @@ use std::time::SystemTime;
 
 use http_body_util::BodyExt as _;
 use http_body_util::Full;
+use hyper::Method;
 use hyper::Request;
 use hyper::Response;
 use hyper::body::Bytes;
@@ -55,6 +65,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
 use tokio::process::Child;
 use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -115,10 +126,15 @@ struct Inner {
     /// `<data>/microvm/`.
     dir: PathBuf,
     events: Mutex<File>,
-    /// The running VM of each version. Held while a VM boots, so the
-    /// concurrent first invocations of a version share one boot.
+    /// The running VM of each version. Held while a VM starts, so the
+    /// concurrent first invocations of a version share one VM.
     vms: tokio::sync::Mutex<HashMap<VersionKey, Arc<Vm>>>,
     booted: AtomicU64,
+    /// True once `<data>/microvm/snapshot/` holds the snapshot of this
+    /// server; only read and set while `vms` is held.
+    snapshotted: AtomicBool,
+    /// Wakes the invocations waiting for a VM to become idle or to go.
+    freed: Arc<Notify>,
 }
 
 /// A running Firecracker process.
@@ -135,6 +151,7 @@ struct Vm {
     kill: Mutex<Option<oneshot::Sender<()>>>,
     /// True once Firecracker has exited.
     exited: watch::Receiver<bool>,
+    freed: Arc<Notify>,
 }
 
 impl Vm {
@@ -168,6 +185,7 @@ impl Drop for Busy {
     fn drop(&mut self) {
         *self.0.last_used.lock().unwrap() = Instant::now();
         self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.0.freed.notify_waiters();
     }
 }
 
@@ -176,6 +194,12 @@ impl MicroVms {
     pub fn open(config: &MicrovmConfig, data: &Path) -> io::Result<MicroVms> {
         let dir = data.join("microvm");
         std::fs::create_dir_all(&dir)?;
+        // A snapshot of an earlier server may hold another rootfs or
+        // machine configuration: the first VM of this one takes its own.
+        let snapshot = dir.join("snapshot");
+        if snapshot.exists() {
+            std::fs::remove_dir_all(&snapshot)?;
+        }
         let events = File::options()
             .create(true)
             .append(true)
@@ -187,6 +211,8 @@ impl MicroVms {
                 events: Mutex::new(events),
                 vms: tokio::sync::Mutex::default(),
                 booted: AtomicU64::new(0),
+                snapshotted: AtomicBool::new(false),
+                freed: Arc::default(),
             }),
         })
     }
@@ -242,6 +268,7 @@ impl MicroVms {
             let vm = inner.vms.lock().await.remove(&key);
             if let Some(vm) = vm {
                 vm.stop().await;
+                inner.freed.notify_waiters();
             }
         });
     }
@@ -261,34 +288,43 @@ impl MicroVms {
         for vm in &stopped {
             vm.stop().await;
         }
+        self.inner.freed.notify_waiters();
         stopped.len()
     }
 
-    /// The running VM of `version`, booting it if needed, with the
-    /// invocation counted on it.
+    /// The running VM of `version`, starting it if needed, with the
+    /// invocation counted on it. With `max_vms` running and none idle, it
+    /// waits until one is idle or gone.
     async fn vm_for(&self, version: &Version, secrets: &Secrets) -> Result<Busy, String> {
         let key = version.key();
-        let mut vms = self.inner.vms.lock().await;
-        if let Some(vm) = vms.get(&key)
-            && !vm.has_exited()
-        {
-            return Ok(Busy::new(vm.clone()));
-        }
-        vms.remove(&key);
-        let max_vms = self.inner.config.max_vms;
-        if vms.len() >= max_vms {
-            let idle = vms
-                .iter()
-                .filter(|(_, vm)| vm.in_flight.load(Ordering::SeqCst) == 0)
-                .min_by_key(|(_, vm)| *vm.last_used.lock().unwrap())
-                .map(|(key, _)| key.clone());
-            let Some(idle) = idle else {
-                return Err(format!("all {max_vms} microvms are busy"));
-            };
-            if let Some(vm) = vms.remove(&idle) {
-                vm.stop().await;
+        let mut vms = loop {
+            let mut vms = self.inner.vms.lock().await;
+            if let Some(vm) = vms.get(&key)
+                && !vm.has_exited()
+            {
+                return Ok(Busy::new(vm.clone()));
             }
-        }
+            vms.remove(&key);
+            if vms.len() < self.inner.config.max_vms {
+                break vms;
+            }
+            let idle = least_recently_used(vms.iter().map(|(key, vm)| {
+                let last_used = *vm.last_used.lock().unwrap();
+                (key, vm.in_flight.load(Ordering::SeqCst), last_used)
+            }))
+            .cloned();
+            if let Some(idle) = idle {
+                if let Some(vm) = vms.remove(&idle) {
+                    vm.stop().await;
+                }
+                break vms;
+            }
+            // Registered before the map is released, so no wakeup is lost.
+            let mut freed = std::pin::pin!(self.inner.freed.notified());
+            freed.as_mut().enable();
+            drop(vms);
+            freed.await;
+        };
         let vm = boot(&self.inner, version, secrets).await?;
         vms.insert(key, vm.clone());
         Ok(Busy::new(vm))
@@ -302,7 +338,19 @@ impl MicroVms {
             .await
             .retain(|_, running| !Arc::ptr_eq(running, vm));
         vm.stop().await;
+        self.inner.freed.notify_waiters();
     }
+}
+
+/// The key of the idle VM, of `(key, invocations in flight, last use)`,
+/// used longest ago: the one to stop when `max_vms` are running.
+fn least_recently_used<'a, K>(
+    vms: impl IntoIterator<Item = (&'a K, usize, Instant)>,
+) -> Option<&'a K> {
+    vms.into_iter()
+        .filter(|(_, in_flight, _)| *in_flight == 0)
+        .min_by_key(|(_, _, last_used)| *last_used)
+        .map(|(key, _, _)| key)
 }
 
 impl Inner {
@@ -327,8 +375,8 @@ fn kvm_available() -> bool {
     unsafe { libc::access(KVM.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
 }
 
-/// Launches Firecracker for `version`, configures and starts its VM, waits
-/// for the guest and sends it the function.
+/// Launches Firecracker for `version`, boots its VM (and snapshots it) or
+/// restores the snapshot, waits for the guest and sends it the function.
 async fn boot(inner: &Arc<Inner>, version: &Version, secrets: &Secrets) -> Result<Arc<Vm>, String> {
     let config = &inner.config;
     let name = format!("vm{}", inner.booted.fetch_add(1, Ordering::SeqCst) + 1);
@@ -383,6 +431,7 @@ async fn boot(inner: &Arc<Inner>, version: &Version, secrets: &Secrets) -> Resul
         last_used: Mutex::new(booted),
         kill: Mutex::new(Some(kill)),
         exited,
+        freed: inner.freed.clone(),
     });
     tokio::spawn(supervise(
         inner.clone(),
@@ -393,11 +442,26 @@ async fn boot(inner: &Arc<Inner>, version: &Version, secrets: &Secrets) -> Resul
         exit,
     ));
 
-    match start(&vm, &api, config, version, secrets).await {
+    let started = if inner.snapshotted.load(Ordering::SeqCst) {
+        restore(inner, &vm, &api).await
+    } else {
+        start(inner, &vm, &api).await
+    };
+    let ready = match started {
         Ok(()) => {
-            inner.event(&vm, "boot", booted.elapsed());
-            Ok(vm)
+            retry(&vm, "the guest agent", GUEST_TIMEOUT, || {
+                vsock_connect(&vm.vsock)
+            })
+            .await
         }
+        Err(message) => Err(message),
+    };
+    let sent = match ready {
+        Ok(stream) => send_function(stream, version, secrets).await,
+        Err(message) => Err(message),
+    };
+    match sent {
+        Ok(()) => Ok(vm),
         Err(message) => {
             vm.stop().await;
             Err(format!(
@@ -409,27 +473,63 @@ async fn boot(inner: &Arc<Inner>, version: &Version, secrets: &Secrets) -> Resul
     }
 }
 
-/// Configures and starts the VM of a launched Firecracker, waits for its
-/// guest and sends it the function.
-async fn start(
-    vm: &Vm,
-    api: &Path,
-    config: &MicrovmConfig,
-    version: &Version,
-    secrets: &Secrets,
-) -> Result<(), String> {
+/// Configures and starts the VM of a launched Firecracker and, once its
+/// guest listens, snapshots it: pause, `Full` snapshot, resume.
+async fn start(inner: &Inner, vm: &Vm, api: &Path) -> Result<(), String> {
     retry(vm, "the Firecracker API socket", API_TIMEOUT, || {
         UnixStream::connect(api)
     })
     .await?;
-    for (path, body) in api_calls(config, &vm.vsock) {
-        api_put(api, path, &body).await?;
+    for (path, body) in api_calls(&inner.config, &vm.vsock) {
+        api_request(api, Method::PUT, path, &body).await?;
     }
-    let stream = retry(vm, "the guest agent", GUEST_TIMEOUT, || {
+    // The guest listens once a connection gets through; the snapshot
+    // resets every vsock connection anyway.
+    let probe = retry(vm, "the guest agent", GUEST_TIMEOUT, || {
         vsock_connect(&vm.vsock)
     })
     .await?;
-    send_function(stream, version, secrets).await
+    drop(probe);
+    inner.event(vm, "boot", vm.booted.elapsed());
+
+    let snapshotting = Instant::now();
+    let snapshot = inner.dir.join("snapshot");
+    std::fs::create_dir_all(&snapshot).map_err(|e| format!("{}: {e}", snapshot.display()))?;
+    let paused = json!({ "state": "Paused" });
+    api_request(api, Method::PATCH, "/vm", &paused).await?;
+    let created = api_request(
+        api,
+        Method::PUT,
+        "/snapshot/create",
+        &snapshot_create_body(&snapshot),
+    )
+    .await;
+    // Resumed even if the snapshot failed, so the VM is not left paused.
+    let resumed = json!({ "state": "Resumed" });
+    api_request(api, Method::PATCH, "/vm", &resumed).await?;
+    created?;
+    inner.snapshotted.store(true, Ordering::SeqCst);
+    inner.event(vm, "snapshot_created", snapshotting.elapsed());
+    Ok(())
+}
+
+/// Loads the snapshot in a launched Firecracker and resumes its VM, with
+/// its own vsock `uds_path`. `restored` counts from the launch of
+/// Firecracker to the answer of `PUT /snapshot/load`.
+///
+/// Every restored VM loads the same memory file: Firecracker maps it
+/// `MAP_PRIVATE`, so a VM's writes go to its own copy-on-write pages and
+/// the file, which must stay unchanged, is only read
+/// (`docs/snapshotting/snapshot-support.md` at v1.18.0). No copy per VM.
+async fn restore(inner: &Inner, vm: &Vm, api: &Path) -> Result<(), String> {
+    retry(vm, "the Firecracker API socket", API_TIMEOUT, || {
+        UnixStream::connect(api)
+    })
+    .await?;
+    let body = snapshot_load_body(&inner.dir.join("snapshot"), &vm.vsock);
+    api_request(api, Method::PUT, "/snapshot/load", &body).await?;
+    inner.event(vm, "restored", vm.booted.elapsed());
+    Ok(())
 }
 
 /// Waits for Firecracker to exit, or kills it when asked, and records
@@ -463,6 +563,8 @@ async fn supervise(
     {
         vms.remove(&key);
     }
+    drop(vms);
+    inner.freed.notify_waiters();
 }
 
 /// Calls `attempt` every `RETRY` until it succeeds, Firecracker exits or
@@ -525,13 +627,38 @@ fn api_calls(config: &MicrovmConfig, vsock: &Path) -> Vec<(&'static str, Value)>
     ]
 }
 
-/// `PUT <path>` with `body` on the API socket `api`; any status but 2xx is
-/// an error with Firecracker's message.
-async fn api_put(api: &Path, path: &str, body: &Value) -> Result<(), String> {
+/// Body of `PUT /snapshot/create`: a `Full` snapshot in `dir`.
+fn snapshot_create_body(dir: &Path) -> Value {
+    json!({
+        "snapshot_type": "Full",
+        "snapshot_path": dir.join("vm.state").to_string_lossy(),
+        "mem_file_path": dir.join("vm.mem").to_string_lossy(),
+    })
+}
+
+/// Body of `PUT /snapshot/load`: the snapshot in `dir`, its memory from
+/// the file, resumed at once and with the vsock device on `vsock`.
+fn snapshot_load_body(dir: &Path, vsock: &Path) -> Value {
+    json!({
+        "snapshot_path": dir.join("vm.state").to_string_lossy(),
+        "mem_backend": {
+            "backend_type": "File",
+            "backend_path": dir.join("vm.mem").to_string_lossy(),
+        },
+        "resume_vm": true,
+        "vsock_override": { "uds_path": vsock.to_string_lossy() },
+    })
+}
+
+/// `<method> <path>` with `body` on the API socket `api`; any status but
+/// 2xx is an error with Firecracker's message.
+async fn api_request(api: &Path, method: Method, path: &str, body: &Value) -> Result<(), String> {
     let stream = UnixStream::connect(api)
         .await
         .map_err(|e| format!("{}: {e}", api.display()))?;
-    let request = Request::put(path)
+    let request = Request::builder()
+        .method(method.clone())
+        .uri(path)
         .header(hyper::header::HOST, "localhost")
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .header(hyper::header::ACCEPT, "application/json")
@@ -539,11 +666,11 @@ async fn api_put(api: &Path, path: &str, body: &Value) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let response = send(stream, request)
         .await
-        .map_err(|e| format!("PUT {path}: {e}"))?;
+        .map_err(|e| format!("{method} {path}: {e}"))?;
     let status = response.status();
     let text = read_text(response).await;
     if !status.is_success() {
-        return Err(format!("PUT {path}: {status} {text}"));
+        return Err(format!("{method} {path}: {status} {text}"));
     }
     Ok(())
 }
@@ -838,5 +965,41 @@ mod tests {
             ("/actions", json!({ "action_type": "InstanceStart" })),
         ];
         assert_eq!(calls, expected);
+    }
+
+    #[test]
+    fn snapshots_to_and_restores_from_files() {
+        let dir = Path::new("/data/microvm/snapshot");
+        assert_eq!(
+            snapshot_create_body(dir),
+            json!({
+                "snapshot_type": "Full",
+                "snapshot_path": "/data/microvm/snapshot/vm.state",
+                "mem_file_path": "/data/microvm/snapshot/vm.mem",
+            })
+        );
+        assert_eq!(
+            snapshot_load_body(dir, Path::new("/data/microvm/vm2/v.sock")),
+            json!({
+                "snapshot_path": "/data/microvm/snapshot/vm.state",
+                "mem_backend": {
+                    "backend_type": "File",
+                    "backend_path": "/data/microvm/snapshot/vm.mem",
+                },
+                "resume_vm": true,
+                "vsock_override": { "uds_path": "/data/microvm/vm2/v.sock" },
+            })
+        );
+    }
+
+    #[test]
+    fn stops_the_idle_vm_used_longest_ago() {
+        let now = Instant::now();
+        let ago = |ms| now - Duration::from_millis(ms);
+        let (a, b, c) = ("a", "b", "c");
+        let vms = [(&a, 0, ago(10)), (&b, 1, ago(30)), (&c, 0, ago(20))];
+        assert_eq!(least_recently_used(vms), Some(&c));
+        let busy = [(&a, 2, ago(10)), (&b, 1, ago(30))];
+        assert_eq!(least_recently_used(busy), None);
     }
 }

@@ -1001,6 +1001,13 @@ async fn serve_admin(state: &Arc<State>, request: Request<Incoming>) -> Response
             let destroyed = state.workers.recycle(None).await;
             json_response(StatusCode::OK, json!({ "destroyed": destroyed }))
         }
+        (&Method::POST, ["_chispa", "v1", "microvm", "recycle"]) => {
+            let stopped = match &state.microvms {
+                Some(microvms) => microvms.stop(None).await,
+                None => 0,
+            };
+            json_response(StatusCode::OK, json!({ "stopped": stopped }))
+        }
         _ => json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" })),
     }
 }

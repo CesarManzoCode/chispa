@@ -6,10 +6,12 @@ fetches Firecracker and the guest kernel if missing, builds the guest image
 in `target/acceptance/microvm_parity/image/`, starts the server with the
 `microvm` configuration, deploys `acceptance/functions/parity/` as
 `p/parity_isolate` and as `p/parity_vm` with `tier: "microvm"`, and sends
-the same request to both. Writes `result.json` with
-`{"isolate": {"status","body"}, "microvm": {"status","body"},
-"restored": null}` and a copy of `events.jsonl`, and exits 0 only if both
-answered 200 with the same body.
+the same request to both. Then it calls `POST /_chispa/v1/microvm/recycle`
+and sends the request to `p/parity_vm` again, which restores a VM from the
+snapshot. Writes `result.json` with `{"isolate": {"status","body"},
+"microvm": {"status","body"}, "restored": {"status","body"}}` and a copy of
+`events.jsonl`, and exits 0 only if the three answered 200 with the same
+body and `events.jsonl` has a `restored` event after the recycle.
 """
 
 import os
@@ -58,18 +60,41 @@ def main():
                 "POST", f"/p/{function}{TAIL}", BODY, headers, timeout=120
             )
             results[tier] = {"status": response.status, "body": response.text()}
-    events = server.data / "microvm" / "events.jsonl"
+        events = server.data / "microvm" / "events.jsonl"
+        before_recycle = len(harness.read_jsonl(events))
+        recycle = harness.http_request(
+            f"http://{server.admin}/_chispa/v1/microvm/recycle", "POST"
+        )
+        print(f"{NAME}: recycle {recycle.status} {recycle.text()}")
+        response = server.request(
+            "POST", f"/p/parity_vm{TAIL}", BODY, headers, timeout=120
+        )
+        results["restored"] = {"status": response.status, "body": response.text()}
+        after_recycle = harness.read_jsonl(events)[before_recycle:]
     if events.exists():
         shutil.copy(events, out / "events.jsonl")
-    results["restored"] = None
     harness.write_json(out / "result.json", results)
 
-    isolate, microvm = results["isolate"], results["microvm"]
-    same = isolate["status"] == 200 and isolate == microvm
-    if not same:
-        print(f"FAIL isolate={isolate} microvm={microvm}", file=sys.stderr)
-    print(f"{NAME}: {'same' if same else 'different'} response on both tiers")
-    return 0 if same else 1
+    isolate, microvm, restored = (
+        results["isolate"],
+        results["microvm"],
+        results["restored"],
+    )
+    checks = {
+        "same response on both tiers": isolate["status"] == 200 and isolate == microvm,
+        "same response after restore": restored == isolate,
+        "restored event after recycle": any(
+            row.get("event") == "restored" for row in after_recycle
+        ),
+    }
+    for check, ok in checks.items():
+        print(f"{'ok  ' if ok else 'FAIL'} {check}")
+    if not all(checks.values()):
+        print(
+            f"FAIL isolate={isolate} microvm={microvm} restored={restored}",
+            file=sys.stderr,
+        )
+    return 0 if all(checks.values()) else 1
 
 
 if __name__ == "__main__":
