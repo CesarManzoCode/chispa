@@ -19,6 +19,19 @@ pub struct Config {
     pub snapshot: SnapshotConfig,
     pub otlp: OtlpConfig,
     pub alerts: Vec<AlertRule>,
+    /// DevTools inspector of `--inspect` and `--inspect-function`, never
+    /// read from the file.
+    #[serde(skip)]
+    pub inspect: Option<InspectConfig>,
+}
+
+/// Where the inspector listens and the function its sessions inspect
+/// (vault/CONTRACT.md §12).
+#[derive(Debug, Clone)]
+pub struct InspectConfig {
+    pub listen: String,
+    pub project: String,
+    pub function: String,
 }
 
 /// OTLP export (vault/CONTRACT.md §9): without an endpoint nothing is
@@ -57,6 +70,7 @@ impl Default for Config {
             snapshot: SnapshotConfig::default(),
             otlp: OtlpConfig::default(),
             alerts: Vec::new(),
+            inspect: None,
         }
     }
 }

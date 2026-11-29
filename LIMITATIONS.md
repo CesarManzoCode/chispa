@@ -15,7 +15,10 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - La redacción reemplaza toda aparición del valor: un secreto corto o común (por ejemplo `1` o `true`) también borra ese texto donde aparezca sin ser secreto.
 - Los secretos son por proyecto: todas las funciones de un proyecto ven los mismos.
 - La salida de `console` de un temporizador que se dispara después de responder se registra con la invocación siguiente de ese isolate, que es cuando vuelve a correr su event loop.
-- Con una sesión de inspector abierta, la función inspeccionada corre sin límites de CPU ni de reloj de pared.
+- Con una sesión de inspector abierta, la función inspeccionada corre sin límites de CPU ni de reloj de pared, y sus invocaciones van de una en una a un solo isolate: mientras una está en pausa en un breakpoint, las demás esperan.
+- El inspector solo inspecciona una función por proceso y no tiene autenticación: quien alcance su dirección puede evaluar código en ese isolate. Desplegar una versión nueva, cambiar los secretos del proyecto o cortar una invocación por un límite cierra las sesiones abiertas.
+- En una función TypeScript, `Debugger.setBreakpointByUrl` usa las líneas del JS transpilado; no se probó si un cliente las traduce con el source map en línea.
+- `chispa logs --follow` relee los archivos cada 200 ms: una línea nueva tarda hasta ese tiempo en salir.
 - `fetch`, `Request`, `Response` y `Headers` son una implementación propia de un subconjunto del estándar, no la de Deno.
 - No hay `Deno.connect`, Web Workers, `node:` modules ni importación de módulos remotos.
 - Con `snapshot.enabled=false` el runtime lee el JS de deno_web, deno_webidl y el bootstrap de chispa desde las rutas donde se compiló (registro de cargo y `crates/chispa/src/js/`): ese modo solo funciona en la máquina que compiló el binario.

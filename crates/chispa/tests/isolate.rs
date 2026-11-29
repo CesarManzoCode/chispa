@@ -24,6 +24,7 @@ async fn serves_json_with_env_and_hides_internals() {
         let env = HashMap::from([("X".to_string(), "hola".to_string())]);
         isolate
             .bind(
+                ("p", "f"),
                 &fixture("env_json"),
                 "index.ts",
                 env,
@@ -59,6 +60,7 @@ async fn module_without_serve_is_boot_error() {
     let mut isolate = Isolate::new(true, MEMORY_MB);
     let err = isolate
         .bind(
+            ("p", "f"),
             &fixture("no_serve"),
             "index.ts",
             HashMap::new(),
@@ -75,6 +77,7 @@ async fn import_outside_function_dir_fails() {
     let mut isolate = Isolate::new(true, MEMORY_MB);
     let err = isolate
         .bind(
+            ("p", "f"),
             &fixture("escape/inner"),
             "index.ts",
             HashMap::new(),

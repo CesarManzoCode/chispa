@@ -20,6 +20,12 @@
 //!
 //! Its heap limit is fixed when it is created; CPU, peak heap and
 //! termination are tracked by its `Meter` (see src/limits.rs).
+//!
+//! An isolate created with `new_inspected` has deno_core's
+//! `JsRuntimeInspector`, which DevTools sessions join (src/inspector.rs).
+//! Its event loop polls the sessions during an invocation, and V8 runs a
+//! nested message loop while it is paused on a breakpoint; between
+//! invocations the worker polls them with `poll_inspector`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,10 +39,12 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
+use deno_core::InspectorSessionProxy;
 use deno_core::JsRuntime;
 use deno_core::ModuleSpecifier;
 use deno_core::PollEventLoopOptions;
 use deno_core::RuntimeOptions;
+use deno_core::futures::channel::mpsc::UnboundedSender;
 use deno_core::serde_v8;
 use deno_core::v8;
 use serde::Deserialize;
@@ -57,6 +65,7 @@ use crate::extension::TmpDir;
 use crate::limits::Limit;
 use crate::limits::Meter;
 use crate::loader::FunctionLoader;
+use crate::loader::module_url;
 
 /// Base snapshot built by `build.rs`: deno_webidl, deno_web and the chispa
 /// bootstrap, never user code.
@@ -227,6 +236,15 @@ impl Isolate {
     /// from the base snapshot or, without it, by evaluating the extensions
     /// from scratch.
     pub fn new(use_snapshot: bool, memory_mb: u64) -> Isolate {
+        Isolate::create(use_snapshot, memory_mb, false)
+    }
+
+    /// Like `new`, with a `JsRuntimeInspector` for DevTools sessions.
+    pub fn new_inspected(use_snapshot: bool, memory_mb: u64) -> Isolate {
+        Isolate::create(use_snapshot, memory_mb, true)
+    }
+
+    fn create(use_snapshot: bool, memory_mb: u64, inspector: bool) -> Isolate {
         let loader = Rc::new(FunctionLoader::default());
         let (startup_snapshot, residual_js, residual_esm): (_, &'static [_], &'static [_]) =
             if use_snapshot {
@@ -245,6 +263,9 @@ impl Isolate {
             startup_snapshot,
             residual_lazy_js_sources: residual_js,
             residual_lazy_esm_sources: residual_esm,
+            inspector,
+            // Names its context "main realm" for DevTools.
+            is_main: inspector,
             ..Default::default()
         });
         // Installs `Deno` and `EdgeRuntime` and removes the internals from
@@ -284,18 +305,38 @@ impl Isolate {
         self.runtime.op_state().borrow_mut().put(sink);
     }
 
+    /// Where new DevTools sessions join this isolate, created with
+    /// `new_inspected`.
+    pub fn inspector_sessions(&self) -> UnboundedSender<InspectorSessionProxy> {
+        self.runtime.inspector().get_session_sender()
+    }
+
+    /// Handles the pending messages of the DevTools sessions while no
+    /// invocation runs, blocking while paused, and registers `cx` to be
+    /// woken by the next one. Only for an isolate made with `new_inspected`.
+    pub fn poll_inspector(&mut self, cx: &mut Context<'_>) {
+        let mut raw = self.raw;
+        // SAFETY: `raw` is the isolate of this runtime, alive while `self` is.
+        let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw) };
+        unsafe { isolate.enter() };
+        self.runtime.inspector().poll_sessions_from_event_loop(cx);
+        unsafe { isolate.exit() };
+    }
+
     /// Sets the outbound I/O of `fetch` and `Chispa.pg`; the worker installs
     /// it before binding.
     pub fn set_host(&mut self, io: HostIo) {
         self.runtime.op_state().borrow_mut().put(io);
     }
 
-    /// Binds the isolate to a function version: its directory, entrypoint,
-    /// the environment visible to `Deno.env.get` and the directory behind
-    /// `Chispa.tmp`, which must be its own and is removed with it. Loads and
-    /// evaluates the entrypoint, which must call `Deno.serve` exactly once.
+    /// Binds the isolate to a version of `project/function`: its directory,
+    /// entrypoint, the environment visible to `Deno.env.get` and the
+    /// directory behind `Chispa.tmp`, which must be its own and is removed
+    /// with it. Loads and evaluates the entrypoint, which must call
+    /// `Deno.serve` exactly once.
     pub async fn bind(
         &mut self,
+        (project, function): (&str, &str),
         dir: &Path,
         entrypoint: &str,
         env: HashMap<String, String>,
@@ -303,12 +344,19 @@ impl Isolate {
     ) -> Result<(), InvokeError> {
         let raw = self.raw;
         let meter = self.meter.clone();
-        let inner = Some(Box::pin(self.bind_entered(dir, entrypoint, env, tmp)));
+        let inner = Some(Box::pin(self.bind_entered(
+            (project, function),
+            dir,
+            entrypoint,
+            env,
+            tmp,
+        )));
         Entered { raw, meter, inner }.await
     }
 
     async fn bind_entered(
         &mut self,
+        (project, function): (&str, &str),
         dir: &Path,
         entrypoint: &str,
         env: HashMap<String, String>,
@@ -321,9 +369,9 @@ impl Isolate {
         let root = dir
             .canonicalize()
             .map_err(|e| boot(&format!("function directory {}: {e}", dir.display())))?;
-        let main = ModuleSpecifier::from_file_path(root.join(entrypoint))
-            .map_err(|()| boot(&format!("invalid entrypoint {entrypoint:?}")))?;
-        self.loader.bind(root);
+        let main = ModuleSpecifier::parse(&module_url(project, function, entrypoint))
+            .map_err(|_| boot(&format!("invalid entrypoint {entrypoint:?}")))?;
+        self.loader.bind(root, project, function);
         self.runtime.op_state().borrow_mut().put(FunctionEnv(env));
         self.runtime
             .op_state()

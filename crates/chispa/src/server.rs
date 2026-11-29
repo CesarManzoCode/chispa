@@ -29,6 +29,10 @@
 //!
 //! Every log line and every error message about a function goes through
 //! the `Redactor` of src/redact.rs before it leaves the process.
+//!
+//! With `inspect` in the configuration it also starts the DevTools
+//! inspector of src/inspector.rs, whose sessions join the isolate of that
+//! function.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -45,6 +49,7 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use deno_core::InspectorSessionProxy;
 use futures_util::SinkExt as _;
 use futures_util::StreamExt as _;
 use http_body_util::BodyExt as _;
@@ -77,6 +82,8 @@ use crate::alerts::Alerts;
 use crate::auth;
 use crate::auth::CLAIMS_HEADER;
 use crate::config::Config;
+use crate::inspector::OpenSession;
+use crate::limits::Limits;
 use crate::extension::SocketIn;
 use crate::extension::SocketOut;
 use crate::isolate::BodyChunks;
@@ -142,6 +149,8 @@ impl hyper::body::Body for Streamed {
 pub struct Running {
     pub public: SocketAddr,
     pub admin: SocketAddr,
+    /// The DevTools inspector, if `inspect` is set.
+    pub inspect: Option<SocketAddr>,
     exporter: Option<Arc<Exporter>>,
 }
 
@@ -218,6 +227,10 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
             secrets.clone(),
             console,
             tmp_root,
+            config
+                .inspect
+                .as_ref()
+                .map(|i| (i.project.clone(), i.function.clone())),
         ),
         secrets,
         redactor,
@@ -229,11 +242,31 @@ pub async fn start(config: &Config, data: &Path) -> io::Result<Running> {
     for (project, function) in state.store.names() {
         ensure_schedule(&state, &project, &function);
     }
+    let inspect = match &config.inspect {
+        Some(inspect) => {
+            let (project, function) = (inspect.project.clone(), inspect.function.clone());
+            let state = state.clone();
+            // The isolate gets the heap of the live version, if deployed.
+            let open: OpenSession = Box::new(move |proxy: InspectorSessionProxy| {
+                let memory_mb = match state.store.get(&project, &function) {
+                    Some(target) => target.current.load().limits.memory_mb,
+                    None => Limits::default().memory_mb,
+                };
+                state.workers.open_session(proxy, memory_mb)
+            });
+            Some(
+                crate::inspector::start(&inspect.listen, &inspect.project, &inspect.function, open)
+                    .await?,
+            )
+        }
+        None => None,
+    };
     tokio::spawn(accept(public_listener, state.clone(), false));
     tokio::spawn(accept(admin_listener, state, true));
     Ok(Running {
         public,
         admin,
+        inspect,
         exporter,
     })
 }

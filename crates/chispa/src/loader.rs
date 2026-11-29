@@ -2,6 +2,12 @@
 //! stay inside the directory of the bound function version, and transpiles
 //! TypeScript with deno_ast. Any other specifier fails.
 //!
+//! Modules are named by a stable URL, `file:///<project>/<function>/<path>`,
+//! not by their path on disk: the same for every version, so a DevTools
+//! breakpoint set by URL (`Debugger.setBreakpointByUrl`) holds across
+//! isolates, and stack traces do not show the data directory. The loader
+//! maps that URL back to the version directory.
+//!
 //! Static imports and dynamic `import()` both go through `resolve` (deno_core
 //! passes `ResolutionKind::DynamicImport` for the latter), so a rejected
 //! `import()` rejects its promise with the same `TypeError`. `ext:`
@@ -33,23 +39,38 @@ use deno_error::JsErrorBox;
 /// are created before they are bound to a function) and is bound once.
 #[derive(Default)]
 pub struct FunctionLoader {
-    root: RefCell<Option<PathBuf>>,
+    bound: RefCell<Option<Bound>>,
+}
+
+#[derive(Clone)]
+struct Bound {
+    /// Canonical directory of the function version.
+    root: PathBuf,
+    /// `/<project>/<function>`: path of the module URLs.
+    base: PathBuf,
+}
+
+/// URL of the module at `path` of function `project/function`.
+pub fn module_url(project: &str, function: &str, path: &str) -> String {
+    format!("file:///{project}/{function}/{path}")
 }
 
 impl FunctionLoader {
-    /// Binds the loader to the canonical directory of a function version.
-    pub fn bind(&self, root: PathBuf) {
-        *self.root.borrow_mut() = Some(root);
+    /// Binds the loader to the canonical directory of a version of
+    /// `project/function`.
+    pub fn bind(&self, root: PathBuf, project: &str, function: &str) {
+        let base = PathBuf::from(format!("/{project}/{function}"));
+        *self.bound.borrow_mut() = Some(Bound { root, base });
     }
 
-    fn root(&self) -> Result<PathBuf, ModuleLoaderError> {
-        self.root
+    fn bound(&self) -> Result<Bound, ModuleLoaderError> {
+        self.bound
             .borrow()
             .clone()
             .ok_or_else(|| JsErrorBox::generic("isolate is not bound to a function"))
     }
 
-    /// Returns the file path of `specifier` if it is a `file:` URL inside
+    /// Returns the URL path of `specifier` if it is a `file:` URL inside
     /// `root`, comparing lexically normalized paths.
     fn path_inside(root: &Path, specifier: &ModuleSpecifier) -> Option<PathBuf> {
         let path = specifier.to_file_path().ok()?;
@@ -71,18 +92,18 @@ impl ModuleLoader for FunctionLoader {
         referrer: &str,
         kind: ResolutionKind,
     ) -> ModuleResolveResponse {
-        let root = self.root()?;
+        let base = self.bound()?.base;
         let resolved = if kind == ResolutionKind::MainModule {
             ModuleSpecifier::parse(specifier).map_err(|_| denied(specifier))?
         } else {
             let relative = specifier.starts_with("./") || specifier.starts_with("../");
             let referrer = ModuleSpecifier::parse(referrer).map_err(|_| denied(specifier))?;
-            if !relative || Self::path_inside(&root, &referrer).is_none() {
+            if !relative || Self::path_inside(&base, &referrer).is_none() {
                 return Err(denied(specifier));
             }
             referrer.join(specifier).map_err(|_| denied(specifier))?
         };
-        match Self::path_inside(&root, &resolved) {
+        match Self::path_inside(&base, &resolved) {
             Some(path) => ModuleSpecifier::from_file_path(path).map_err(|_| denied(specifier)),
             None => Err(denied(specifier)),
         }
@@ -105,10 +126,14 @@ impl FunctionLoader {
         specifier: &ModuleSpecifier,
         text: bool,
     ) -> Result<ModuleSource, ModuleLoaderError> {
-        let root = self.root()?;
-        let path = Self::path_inside(&root, specifier).ok_or_else(|| denied(specifier.as_str()))?;
+        let Bound { root, base } = self.bound()?;
+        let path = Self::path_inside(&base, specifier).ok_or_else(|| denied(specifier.as_str()))?;
+        let relative = path.strip_prefix(&base).expect("path_inside checked the prefix");
         // Symlinks must not lead out of the function directory either.
-        let real = path.canonicalize().map_err(JsErrorBox::from_err)?;
+        let real = root
+            .join(relative)
+            .canonicalize()
+            .map_err(JsErrorBox::from_err)?;
         if !real.starts_with(&root) {
             return Err(denied(specifier.as_str()));
         }

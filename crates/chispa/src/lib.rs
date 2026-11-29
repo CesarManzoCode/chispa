@@ -6,7 +6,8 @@
 //! of logs, the custom routes and scheduled functions of each project, and
 //! the public and admin HTTP servers, the OTLP export and threshold
 //! alerts of every invocation, outbound `fetch`, JWT verification,
-//! `Chispa.pg`, and the local Storage and Realtime of `chispa services`.
+//! `Chispa.pg`, the local Storage and Realtime of `chispa services`, the
+//! DevTools inspector and `chispa logs`.
 
 pub mod alerts;
 pub mod auth;
@@ -14,9 +15,11 @@ pub mod client;
 pub mod config;
 pub mod extension;
 pub mod fetch;
+pub mod inspector;
 pub mod isolate;
 pub mod limits;
 pub mod loader;
+pub mod logs;
 pub mod pg;
 pub mod pool;
 pub mod redact;

@@ -258,11 +258,18 @@ class Server:
     """A `chispa serve` process with its own ports, config and data dir.
 
     Use it as a context manager or call `start()` and `stop()`; it is also
-    stopped when the interpreter exits.
+    stopped when the interpreter exits. `args` go after the `serve`
+    arguments; `argv` and `ready_line` are the command and the
+    `chispa listening` line it printed, and `inspect` its `inspect=`
+    address, if any.
     """
 
-    def __init__(self, name, config=None, ready_timeout=120):
+    def __init__(self, name, config=None, ready_timeout=120, args=()):
         self.name = name
+        self.args = [str(arg) for arg in args]
+        self.argv = None
+        self.ready_line = None
+        self.inspect = None
         self.dir = artifacts_dir(name)
         self.data = self.dir / "data"
         self.config = dict(config or {})
@@ -293,8 +300,12 @@ class Server:
         write_json(config_path, config)
 
         self._stderr = open(self.dir / "server.stderr.log", "wb")
+        self.argv = [
+            str(binary), "serve", "--config", str(config_path), "--data", str(self.data),
+            *self.args,
+        ]
         self.process = subprocess.Popen(
-            [binary, "serve", "--config", config_path, "--data", self.data],
+            self.argv,
             cwd=ROOT,
             stdout=subprocess.PIPE,
             stderr=self._stderr,
@@ -328,6 +339,8 @@ class Server:
                 )
             if line.startswith(READY_PREFIX):
                 fields = dict(f.split("=", 1) for f in line.split()[2:])
+                self.ready_line = line.rstrip("\n")
+                self.inspect = fields.get("inspect")
                 self.public = fields["public"]
                 self.admin = fields["admin"]
                 self.pid = int(fields["pid"])

@@ -39,6 +39,13 @@
 //! and outbound I/O that runs on the caller's multi-threaded runtime: `fetch`
 //! to the `egress` of its version (src/fetch.rs) and `Chispa.pg` to the
 //! `DATABASE_URL` of its project (src/pg.rs).
+//!
+//! The function named by `--inspect-function` (vault/CONTRACT.md §12)
+//! has, on worker 0, one isolate with deno_core's inspector that DevTools
+//! sessions join. While a session is open, every invocation of that
+//! function runs on that isolate, one at a time and without CPU or
+//! wall-clock limits (a breakpoint would exceed them). Between invocations
+//! worker 0 keeps handling the messages of its sessions.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -52,11 +59,17 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use deno_core::InspectorSessionProxy;
+use deno_core::futures::channel::mpsc::UnboundedSender;
 use serde_json::json;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -105,6 +118,8 @@ struct Job {
     version: Arc<Version>,
     invocation_id: String,
     request: InvokeRequest,
+    /// Runs on the inspected isolate, without CPU limit.
+    inspected: bool,
     control: Arc<Mutex<Control>>,
     /// Gets the response once the handler returns it; dropped unsent if the
     /// invocation fails first.
@@ -133,6 +148,39 @@ enum Message {
     },
     /// Destroy the free isolates of a drained version.
     Drain(VersionKey),
+    /// Join a DevTools session to the inspected isolate, creating it with
+    /// a heap of `memory_mb` if there is none.
+    Inspect {
+        proxy: InspectorSessionProxy,
+        memory_mb: u64,
+    },
+}
+
+/// The function under `--inspect-function` and its open sessions.
+struct Inspect {
+    project: String,
+    function: String,
+    sessions: AtomicUsize,
+    /// Its invocations take turns on its single isolate.
+    turn: Arc<Semaphore>,
+}
+
+impl Inspect {
+    /// Invocations of `version` go to the inspected isolate now.
+    fn covers(&self, version: &Version) -> bool {
+        version.project == self.project
+            && version.function == self.function
+            && self.sessions.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// An open DevTools session: counted until dropped.
+pub struct Session(Arc<Inspect>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.0.sessions.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Free isolates per version, as seen by the router.
@@ -164,14 +212,17 @@ pub struct Workers {
     /// Held while choosing a worker and counting the invocation on it, so
     /// invocations admitted at the same time see each other's load.
     dispatch: Mutex<()>,
+    inspect: Option<Arc<Inspect>>,
 }
 
 impl Workers {
     /// Starts `count` worker threads whose isolates are created from the
     /// base snapshot if `use_snapshot` and pooled as `pool` says, see the
     /// project `secrets`, write their `console` output to `console` and keep
-    /// their `Chispa.tmp` files under `tmp_root`. Must be called inside the
-    /// multi-threaded runtime that will run their outbound I/O.
+    /// their `Chispa.tmp` files under `tmp_root`; `inspect` is the
+    /// `(project, function)` that DevTools sessions may inspect. Must be
+    /// called inside the multi-threaded runtime that will run their
+    /// outbound I/O.
     pub fn start(
         count: usize,
         use_snapshot: bool,
@@ -179,6 +230,7 @@ impl Workers {
         secrets: Arc<Secrets>,
         console: Arc<JsonlLog>,
         tmp_root: PathBuf,
+        inspect: Option<(String, String)>,
     ) -> Workers {
         let shared = Arc::new(Shared {
             use_snapshot,
@@ -196,9 +248,10 @@ impl Workers {
                 let idle = IdleCounts::default();
                 let thread_idle = idle.clone();
                 let shared = shared.clone();
+                let inspector = index == 0 && inspect.is_some();
                 std::thread::Builder::new()
                     .name(format!("chispa-worker-{index}"))
-                    .spawn(move || run(rx, thread_idle, shared))
+                    .spawn(move || run(rx, thread_idle, shared, inspector))
                     .expect("spawn worker thread");
                 Worker {
                     jobs,
@@ -207,10 +260,34 @@ impl Workers {
                 }
             })
             .collect();
+        let inspect = inspect.map(|(project, function)| {
+            Arc::new(Inspect {
+                project,
+                function,
+                sessions: AtomicUsize::new(0),
+                turn: Arc::new(Semaphore::new(1)),
+            })
+        });
         Workers {
             workers,
             dispatch: Mutex::default(),
+            inspect,
         }
+    }
+
+    /// Joins a DevTools session to the isolate of the inspected function,
+    /// on worker 0, which creates it with a heap of `memory_mb` if needed.
+    /// `None` without `--inspect-function`.
+    pub fn open_session(&self, proxy: InspectorSessionProxy, memory_mb: u64) -> Option<Session> {
+        let inspect = self.inspect.clone()?;
+        // Counted before the message, so invocations admitted after it go
+        // to worker 0, behind the session.
+        inspect.sessions.fetch_add(1, Ordering::SeqCst);
+        let session = Session(inspect);
+        let _ = self.workers[0]
+            .jobs
+            .send(Message::Inspect { proxy, memory_mb });
+        Some(session)
     }
 
     /// Destroys the free isolates of `project`, or of every project and the
@@ -244,7 +321,8 @@ impl Workers {
 
     /// Runs `request` on `version` and waits for its response, at most its
     /// `wall_ms`; the rest of the invocation, within the same `wall_ms`, is
-    /// the returned `outcome`.
+    /// the returned `outcome`. An inspected invocation waits its turn and
+    /// has no `wall_ms`.
     pub async fn invoke(
         &self,
         version: Arc<Version>,
@@ -252,19 +330,29 @@ impl Workers {
         request: InvokeRequest,
     ) -> Invocation {
         let key = version.key();
+        let turn = match self.inspect.as_ref().filter(|i| i.covers(&version)) {
+            Some(inspect) => inspect.turn.clone().acquire_owned().await.ok(),
+            None => None,
+        };
+        let inspected = turn.is_some();
         let dispatch = self.dispatch.lock().unwrap();
-        let worker = self
-            .workers
-            .iter()
-            .min_by_key(|w| {
-                let free = w.idle.lock().unwrap().get(&key).is_some_and(|&n| n > 0);
-                (w.active.load(Ordering::Relaxed), !free)
-            })
-            .expect("at least one worker");
+        let worker = if inspected {
+            &self.workers[0]
+        } else {
+            self.workers
+                .iter()
+                .min_by_key(|w| {
+                    let free = w.idle.lock().unwrap().get(&key).is_some_and(|&n| n > 0);
+                    (w.active.load(Ordering::Relaxed), !free)
+                })
+                .expect("at least one worker")
+        };
         worker.active.fetch_add(1, Ordering::Relaxed);
         drop(dispatch);
         let active = worker.active.clone();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(version.limits.wall_ms);
+        let deadline = (!inspected).then(|| {
+            tokio::time::Instant::now() + Duration::from_millis(version.limits.wall_ms)
+        });
         let control = Arc::new(Mutex::new(Control::default()));
         let (head, response) = oneshot::channel();
         let (reply, outcome) = oneshot::channel();
@@ -272,22 +360,21 @@ impl Workers {
             version,
             invocation_id,
             request,
+            inspected,
             control: control.clone(),
             head,
             reply,
         };
         // A worker that stopped drops the job, and with it both senders.
         let _ = worker.jobs.send(Message::Invoke(job));
-        let response = tokio::time::timeout_at(deadline, response)
-            .await
-            .ok()
-            .and_then(Result::ok);
+        let response = within(deadline, response).await.and_then(Result::ok);
         let outcome = Box::pin(async move {
-            let outcome = match tokio::time::timeout_at(deadline, outcome).await {
-                Ok(outcome) => outcome.ok(),
-                Err(_) => Some(expire(&control)),
+            let outcome = match within(deadline, outcome).await {
+                Some(outcome) => outcome.ok(),
+                None => Some(expire(&control)),
             };
             active.fetch_sub(1, Ordering::Relaxed);
+            drop::<Option<OwnedSemaphorePermit>>(turn);
             outcome.unwrap_or_else(|| Outcome {
                 result: Err(InvokeError::Function("worker stopped".into())),
                 cpu_ms: 0.0,
@@ -295,6 +382,17 @@ impl Workers {
             })
         });
         Invocation { response, outcome }
+    }
+}
+
+/// Awaits `future` until `deadline`, if any; `None` if it passed first.
+async fn within<F: Future>(
+    deadline: Option<tokio::time::Instant>,
+    future: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
+        None => Some(future.await),
     }
 }
 
@@ -326,9 +424,28 @@ struct Pools {
     refilling: Cell<bool>,
     idle: IdleCounts,
     shared: Arc<Shared>,
+    /// The inspected isolate while no invocation uses it (worker 0).
+    inspected: RefCell<Option<Inspectee>>,
+    /// Where DevTools sessions join the inspected isolate, also while an
+    /// invocation uses it; `None` once it is destroyed.
+    inspect_sessions: RefCell<Option<UnboundedSender<InspectorSessionProxy>>>,
+    /// Wakes the task that polls the free inspected isolate.
+    inspect_waker: RefCell<Option<Waker>>,
 }
 
-fn run(mut jobs: mpsc::UnboundedReceiver<Message>, idle: IdleCounts, shared: Arc<Shared>) {
+struct Inspectee {
+    isolate: Isolate,
+    memory_mb: u64,
+    /// Version and secrets generation it is bound to, once bound.
+    bound: Option<(VersionKey, u64)>,
+}
+
+fn run(
+    mut jobs: mpsc::UnboundedReceiver<Message>,
+    idle: IdleCounts,
+    shared: Arc<Shared>,
+    inspector: bool,
+) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -343,10 +460,16 @@ fn run(mut jobs: mpsc::UnboundedReceiver<Message>, idle: IdleCounts, shared: Arc
             refilling: Cell::new(false),
             idle,
             shared,
+            inspected: RefCell::default(),
+            inspect_sessions: RefCell::default(),
+            inspect_waker: RefCell::default(),
         });
         if pools.shared.pool.enabled {
             refill(&pools);
             tokio::task::spawn_local(sweep(pools.clone()));
+        }
+        if inspector {
+            tokio::task::spawn_local(poll_inspected(pools.clone()));
         }
         while let Some(message) = jobs.recv().await {
             match message {
@@ -366,9 +489,78 @@ fn run(mut jobs: mpsc::UnboundedReceiver<Message>, idle: IdleCounts, shared: Arc
                     pools.warm.borrow_mut().remove(&key);
                     publish_idle(&pools);
                 }
+                Message::Inspect { proxy, memory_mb } => {
+                    if pools.inspect_sessions.borrow().is_none() {
+                        install_inspected(&pools, memory_mb);
+                    }
+                    // Fails only if the isolate is gone: dropping the proxy
+                    // closes the session.
+                    if let Some(sessions) = pools.inspect_sessions.borrow().as_ref() {
+                        let _ = sessions.unbounded_send(proxy);
+                    }
+                    wake_inspected(&pools);
+                }
             }
         }
     });
+}
+
+/// Replaces the inspected isolate, closing the sessions of the old one,
+/// with a new unbound one with a heap of `memory_mb`.
+fn install_inspected(pools: &Pools, memory_mb: u64) {
+    let isolate = Isolate::new_inspected(pools.shared.use_snapshot, memory_mb);
+    *pools.inspect_sessions.borrow_mut() = Some(isolate.inspector_sessions());
+    *pools.inspected.borrow_mut() = Some(Inspectee {
+        isolate,
+        memory_mb,
+        bound: None,
+    });
+    wake_inspected(pools);
+}
+
+/// Takes the inspected isolate for an invocation of version `key` with the
+/// secrets `generation`, and whether it is bound already. One bound to
+/// another version or generation, or unbound with another heap, is
+/// replaced by a new one.
+fn take_inspected(
+    pools: &Pools,
+    key: &VersionKey,
+    generation: u64,
+    memory_mb: u64,
+) -> (Isolate, bool) {
+    let usable = pools.inspected.borrow().as_ref().is_some_and(|i| match &i.bound {
+        Some((k, g)) => k == key && *g == generation,
+        None => i.memory_mb == memory_mb,
+    });
+    if !usable {
+        install_inspected(pools, memory_mb);
+    }
+    let inspectee = pools
+        .inspected
+        .borrow_mut()
+        .take()
+        .expect("the inspected isolate was just installed");
+    (inspectee.isolate, inspectee.bound.is_some())
+}
+
+/// Handles the DevTools messages of the inspected isolate while it is free.
+async fn poll_inspected(pools: Rc<Pools>) {
+    std::future::poll_fn(|cx| {
+        *pools.inspect_waker.borrow_mut() = Some(cx.waker().clone());
+        if let Some(inspectee) = pools.inspected.borrow_mut().as_mut() {
+            inspectee.isolate.poll_inspector(cx);
+        }
+        Poll::<()>::Pending
+    })
+    .await
+}
+
+/// Makes `poll_inspected` poll again: after the inspected isolate changes
+/// or comes back from an invocation, whose event loop took over its waker.
+fn wake_inspected(pools: &Pools) {
+    if let Some(waker) = pools.inspect_waker.borrow_mut().take() {
+        waker.wake();
+    }
 }
 
 /// Starts creating blank isolates in the background, unless it is already
@@ -421,6 +613,7 @@ async fn handle(job: Job, pools: Rc<Pools>) {
         version,
         invocation_id,
         request,
+        inspected,
         control,
         head,
         reply,
@@ -432,7 +625,7 @@ async fn handle(job: Job, pools: Rc<Pools>) {
     let secrets = shared.secrets.get(&version.project);
     // Free isolates of older versions of this function, or bound with
     // older secrets, are not used again: the pool destroys them.
-    let warm = if enabled {
+    let warm = if enabled && !inspected {
         let warm = pools.warm.borrow_mut().take(&key, secrets.generation);
         publish_idle(&pools);
         warm
@@ -441,6 +634,7 @@ async fn handle(job: Job, pools: Rc<Pools>) {
     };
     let (mut isolate, bound) = match warm {
         Some(isolate) => (isolate, true),
+        None if inspected => take_inspected(&pools, &key, secrets.generation, limits.memory_mb),
         None => {
             let blank = if enabled && limits.memory_mb == Limits::default().memory_mb {
                 pools.blank.borrow_mut().pop()
@@ -457,7 +651,7 @@ async fn handle(job: Job, pools: Rc<Pools>) {
     };
     isolate.set_console(console_sink(&shared, &version, &invocation_id));
     let meter = isolate.meter();
-    meter.start(limits.cpu_ms);
+    meter.start(if inspected { u64::MAX } else { limits.cpu_ms });
     {
         let mut control = control.lock().unwrap();
         control.meter = Some(meter.clone());
@@ -481,7 +675,13 @@ async fn handle(job: Job, pools: Rc<Pools>) {
                 ),
             });
             isolate
-                .bind(&version.dir, &version.entrypoint, env, tmp)
+                .bind(
+                    (&version.project, &version.function),
+                    &version.dir,
+                    &version.entrypoint,
+                    env,
+                    tmp,
+                )
                 .await?;
         }
         let response = isolate.invoke(request).await?;
@@ -504,6 +704,23 @@ async fn handle(job: Job, pools: Rc<Pools>) {
         cpu_ms: meter.cpu_ms(),
         memory_bytes: meter.peak_heap_bytes(),
     };
+    // The inspected isolate survives an exception, so its sessions do; a
+    // boot error or a termination destroys it and closes them.
+    if inspected {
+        if matches!(outcome.result, Ok(()) | Err(InvokeError::Function(_))) {
+            *pools.inspected.borrow_mut() = Some(Inspectee {
+                isolate,
+                memory_mb: limits.memory_mb,
+                bound: Some((key, secrets.generation)),
+            });
+        } else {
+            drop(isolate);
+            pools.inspect_sessions.borrow_mut().take();
+        }
+        wake_inspected(&pools);
+        let _ = reply.send(outcome);
+        return;
+    }
     // Never reused after an error or a termination, once the secrets of
     // its project changed or once its version is drained.
     let current = shared.secrets.get(&version.project).generation;

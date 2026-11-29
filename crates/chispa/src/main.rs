@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chispa::config::Config;
+use chispa::config::InspectConfig;
+use chispa::logs::Filter;
 use clap::Parser;
 use clap::Subcommand;
 use tokio::signal::unix::SignalKind;
@@ -27,6 +29,13 @@ enum Command {
         /// Data directory: deployed versions, logs.
         #[arg(long)]
         data: PathBuf,
+        /// Address of the DevTools inspector, e.g. 127.0.0.1:9229.
+        #[arg(long, requires = "inspect_function")]
+        inspect: Option<String>,
+        /// Function whose isolate the inspector sessions join, as
+        /// <project>/<function>.
+        #[arg(long, requires = "inspect")]
+        inspect_function: Option<String>,
     },
     /// Uploads a directory as a new version of a function.
     Deploy {
@@ -44,6 +53,22 @@ enum Command {
     Secrets {
         #[command(subcommand)]
         command: SecretsCommand,
+    },
+    /// Prints the invocations and the console output of the functions.
+    Logs {
+        /// Data directory of `chispa serve`.
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        function: Option<String>,
+        /// Only the last N lines.
+        #[arg(short = 'n', value_name = "N")]
+        lines: Option<usize>,
+        /// Keeps printing new lines as they are written.
+        #[arg(long)]
+        follow: bool,
     },
     /// Runs the local Storage and Realtime services.
     Services {
@@ -78,7 +103,12 @@ enum SecretsCommand {
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Command::Serve { config, data } => serve(&config, &data),
+        Command::Serve {
+            config,
+            data,
+            inspect,
+            inspect_function,
+        } => serve(&config, &data, inspect.zip(inspect_function)),
         Command::Deploy {
             admin,
             project,
@@ -93,6 +123,13 @@ fn main() -> ExitCode {
                     pairs,
                 },
         } => set_secrets(&admin, &project, &pairs),
+        Command::Logs {
+            data,
+            project,
+            function,
+            lines,
+            follow,
+        } => logs(&data, Filter { project, function }, lines, follow),
         Command::Services {
             listen,
             data,
@@ -108,8 +145,22 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve(config: &Path, data: &Path) -> Result<(), String> {
-    let config = Config::load(config)?;
+/// `inspect` is the address of the inspector and its `<project>/<function>`.
+fn serve(config: &Path, data: &Path, inspect: Option<(String, String)>) -> Result<(), String> {
+    let mut config = Config::load(config)?;
+    if let Some((listen, target)) = inspect {
+        let (project, function) = target
+            .split_once('/')
+            .filter(|(p, f)| !p.is_empty() && !f.is_empty() && !f.contains('/'))
+            .ok_or_else(|| {
+                format!("--inspect-function {target:?}: expected <project>/<function>")
+            })?;
+        config.inspect = Some(InspectConfig {
+            listen,
+            project: project.to_string(),
+            function: function.to_string(),
+        });
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -122,8 +173,12 @@ fn serve(config: &Path, data: &Path) -> Result<(), String> {
             signal(SignalKind::terminate()).map_err(|e| format!("signal handler: {e}"))?;
         let mut interrupt =
             signal(SignalKind::interrupt()).map_err(|e| format!("signal handler: {e}"))?;
+        let inspect = running
+            .inspect
+            .map(|addr| format!(" inspect={addr}"))
+            .unwrap_or_default();
         println!(
-            "chispa listening public={} admin={} pid={}",
+            "chispa listening public={} admin={}{inspect} pid={}",
             running.public,
             running.admin,
             std::process::id()
@@ -163,6 +218,15 @@ fn services(listen: &str, data: &Path, service_key: &str) -> Result<(), String> 
     })?;
     runtime.shutdown_background();
     Ok(())
+}
+
+fn logs(data: &Path, filter: Filter, lines: Option<usize>, follow: bool) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    match chispa::logs::run(data, &filter, lines, follow, &mut out) {
+        // The reader went away, e.g. `| head`.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|e| format!("logs {}: {e}", data.display())),
+    }
 }
 
 fn deploy(admin: &str, project: &str, function: &str, dir: &Path) -> Result<(), String> {
