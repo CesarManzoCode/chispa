@@ -4,7 +4,7 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
 ## [0.1.0] - 2026-11-29
 
-Primera versión: los dos niveles con un solo contrato de función. Las cifras medidas de K1 y K2 están en sus secciones y en el README; K3 queda sin cifras hasta que lo mida su verificador.
+Primera versión: los dos niveles con un solo contrato de función. Las cifras medidas de K1, K2 y K3 están en sus secciones y en el README.
 
 ### Añadido
 
@@ -16,6 +16,24 @@ Primera versión: los dos niveles con un solo contrato de función. Las cifras m
 ### Decisiones
 
 - Agente invitado y gestor de VMs (D31); detalles de `suite.py` y `privileges.py` (D32).
+
+## [K3] - 2026-11-29
+
+Nivel microVM y conjunto completo.
+
+### Añadido
+
+- Nivel microVM: una función con `tier: "microvm"` corre sin cambios dentro de una microVM Firecracker. `chispa guest` hace de init y habla con el host por vsock, sin red. Medido: la misma función responde con el mismo estado y el mismo cuerpo en el nivel isolate y en la microVM.
+- `chispa microvm build-image`: construye sin privilegios el rootfs del invitado, con `chispa` como `/sbin/init` y sus bibliotecas. `scripts/fetch-deps.sh` descarga Firecracker y el kernel invitado con su sha256 fijado.
+- Snapshot y restore: la primera VM del servidor se guarda como snapshot y las siguientes se restauran desde él. Medido: una VM restaurada responde igual que el nivel isolate, y el restore tardó 24.887 ms.
+- Límites de memoria en microVM: una función que se excede dentro de su VM recibe 546 `memory_limit_exceeded`, sin afectar al host ni a otra VM, cuyo PID no cambia y que sigue respondiendo 200.
+- Gestión de VMs: un tope `max_vms`, con cola cuando todas están ocupadas; `POST /_chispa/v1/microvm/recycle`, que detiene todas las VMs; y eventos de arranque, snapshot, restore y parada en `<data>/microvm/events.jsonl`. Si la VM no está disponible, la respuesta es 503 `microvm_unavailable`; si se cae, 502 `microvm_crashed`.
+- `privileges.py`: comprueba que ningún criterio use sudo, cgroups ni TAP.
+- `suite.py`: corre todos los criterios sin red externa, bajo un tope de RSS de 3 GiB. Medido: los 28 scripts pasan, con un pico de 319 MiB.
+
+### Decisiones
+
+- Agente invitado y gestor de VMs (D31); detalles de `suite.py` y `privileges.py`, incluido el formato de las muestras de RSS (D32).
 
 ## [K2] - 2026-11-29
 

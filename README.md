@@ -14,7 +14,7 @@ Las funciones usan la API de Supabase Edge Functions (`Deno.serve`, `Deno.env.ge
 | K0 | Fundación: contrato, investigación con fuentes fijadas, plan | Hecha |
 | K1 | Núcleo del nivel isolate: enrutamiento, límites y terminación, aislamiento, secretos, snapshot y pool, despliegue en caliente | Cerrada |
 | K2 | Plataforma: streaming, WebSockets, segundo plano, programadas, efímero, rutas, OpenTelemetry y alertas, Auth/Postgres/Storage/Realtime, ejemplos, CLI e inspector | Cerrada |
-| K3 | Nivel microVM Firecracker, conjunto completo sin red bajo tope de memoria | Construido, sin medir por el verificador de K3 |
+| K3 | Nivel microVM Firecracker, conjunto completo sin red bajo tope de memoria | Cerrada |
 
 ## Resultados
 
@@ -51,13 +51,18 @@ Medidos por el verificador de K2 el 2026-11-29, en esta máquina. La base es el 
 
 ### K3
 
-Construido y pendiente de medir por el verificador de K3:
+Construido y pendiente de medir### K3
 
-- Nivel microVM: `chispa microvm build-image` construye el rootfs del invitado sin privilegios, una función con `tier: "microvm"` corre sin cambios dentro de una microVM Firecracker con `chispa guest` como init, y las VMs siguientes se restauran desde un snapshot. `microvm_parity.py` y `microvm_memory.py` lo comprueban.
-- `privileges.py`: ningún archivo de `acceptance/`, `scripts/` ni `crates/` usa root, cgroups ni dispositivos TAP.
-- `suite.py`: todos los scripts de aceptación corren uno tras otro sin red externa mientras se muestrea el RSS de todo el árbol de procesos contra un tope de 3 GiB.
+Medidos por el verificador de K3 el 2026-11-29, en esta máquina con `/dev/kvm`, sobre el commit `3aaeb82`. Pasan las seis pruebas de aceptación de K3, ninguna con 77, y las de K0, K1 y K2 siguen pasando.
 
-Este README no da ninguna cifra de K3 hasta que la mida el verificador.
+| Prueba | Resultado medido |
+| --- | --- |
+| Paridad isolate y microVM | La misma función responde con el mismo estado y el mismo cuerpo en el nivel isolate y dentro de una microVM Firecracker |
+| Restore desde snapshot | Una microVM restaurada desde snapshot responde igual que el nivel isolate; el restore tardó 24.887 ms |
+| Memoria en microVM | La función que se excede dentro de su VM recibe 546 `memory_limit_exceeded`, la otra VM responde 200 y no cambia el PID del host ni el de la otra VM |
+| Sin privilegios | `privileges.py` no encuentra sudo, TAP ni cgroups en `acceptance/`, `scripts/` ni `crates/` |
+| Conjunto completo sin red | Los 28 scripts de aceptación pasan dentro de una red aislada, con un pico de RSS de 319 MiB contra un tope de 3072 MiB |
+| Documentación | README con lo que no se comprueba con un script, `LIMITATIONS.md` y CHANGELOG con la versión 0.1.0 |
 
 Las verificaciones previas de la plataforma (V8, Firecracker, colector OpenTelemetry) están en [`vault/RESEARCH.md`](vault/RESEARCH.md).
 
