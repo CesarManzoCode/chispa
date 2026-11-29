@@ -993,6 +993,23 @@ mod tests {
     }
 
     #[test]
+    fn maps_the_guest_error_header_to_its_error() {
+        assert!(matches!(guest_error("boot_error"), Some(InvokeError::Boot(_))));
+        assert!(matches!(
+            guest_error("function_error"),
+            Some(InvokeError::Function(_))
+        ));
+        for limit in [Limit::Cpu, Limit::Memory, Limit::WallClock] {
+            assert!(matches!(
+                guest_error(limit.code()),
+                Some(InvokeError::Limit(l)) if l == limit
+            ));
+        }
+        assert!(guest_error("invalid_jwt").is_none());
+        assert!(guest_error("").is_none());
+    }
+
+    #[test]
     fn stops_the_idle_vm_used_longest_ago() {
         let now = Instant::now();
         let ago = |ms| now - Duration::from_millis(ms);

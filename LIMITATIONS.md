@@ -72,4 +72,8 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 
 - Los tiempos (arranque en frío, streaming, despliegue) se miden en esta máquina, con su carga del momento; no son cifras de producción.
 - El CI solo corre los tests de Rust; los scripts de aceptación necesitan Postgres, el colector, llama-server y KVM, y corren en local.
+- `suite.py` necesita user namespaces sin privilegios (`unshare -rn`); en una máquina que los tenga desactivados no corre. Descarga las dependencias y compila con red antes de aislarse: lo que se comprueba sin red es la ejecución de los criterios, no la descarga ni la compilación.
+- La comprobación de que no hay red es un solo `connect` a `1.1.1.1:443`; no se prueba cada destino posible.
+- El pico de RSS de `suite.py` es la suma de `VmRSS` de su árbol de procesos muestreada cada 100 ms: un pico más corto que el intervalo puede no verse, y las páginas compartidas entre procesos cuentan una vez por proceso. Una VM de Firecracker solo cuenta las páginas de su memoria que el invitado ya tocó. Los scripts corren de uno en uno, así que el tope no dice nada de correrlos en paralelo.
+- `privileges.py` es una búsqueda de texto de cinco cadenas en `acceptance/`, `scripts/` y `crates/`: no detecta un privilegio pedido de otra forma (capacidades de archivo, `setuid`, otra ruta o un programa externo que lo pida por dentro), ni revisa las dependencias de crates.io.
 - Los criterios de K2 que dependen de concurrencia y tiempos (streaming, WebSockets, segundo plano, programadas, alertas) pasaron en una sola corrida registrada del verificador; no se midió con qué frecuencia fallan de forma intermitente.

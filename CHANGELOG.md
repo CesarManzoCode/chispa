@@ -2,6 +2,21 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [0.1.0] - 2026-11-29
+
+Primera versión: los dos niveles con un solo contrato de función. Las cifras medidas de K1 y K2 están en sus secciones y en el README; K3 queda sin cifras hasta que lo mida su verificador.
+
+### Añadido
+
+- K1, nivel isolate: `chispa serve` enruta `/<proyecto>/<función>` a la versión desplegada y la ejecuta en un isolate de V8 propio con `Deno.serve` y `Deno.env.get`; límites de heap, CPU y reloj de pared por invocación con 546 y 504 sin tumbar el proceso; variables de entorno por función y secretos por proyecto que nunca salen en logs ni en el snapshot; snapshot de arranque y pool tibio; despliegue en caliente sin peticiones perdidas con `chispa deploy`.
+- K2, plataforma: respuestas en streaming, WebSockets, tareas en segundo plano con `EdgeRuntime.waitUntil`, funciones programadas, almacenamiento efímero, rutas propias por proyecto, un span y una métrica OpenTelemetry por invocación, alertas de errores y latencia, `fetch` saliente con lista `egress`, verificación de JWT, `Chispa.pg` sobre Postgres, Storage y Realtime locales con `chispa services`, cuatro funciones de ejemplo, `chispa logs` e inspector de DevTools.
+- K3, nivel microVM: `chispa microvm build-image` construye sin privilegios el rootfs del invitado; una función con `tier: "microvm"` corre sin cambios dentro de una microVM Firecracker con `chispa guest` como init, hablando con el host por vsock y sin red; las VMs siguientes se restauran desde un snapshot; hasta `max_vms` VMs a la vez, con cola cuando están todas ocupadas, `POST /_chispa/v1/microvm/recycle` y eventos en `<data>/microvm/events.jsonl`.
+- K3, pruebas: `privileges.py` comprueba que ningún criterio usa root, cgroups ni TAP, y `suite.py` corre todos los criterios sin red externa midiendo el pico de RSS de todo el conjunto contra un tope de 3 GiB.
+
+### Decisiones
+
+- Agente invitado y gestor de VMs (D31); detalles de `suite.py` y `privileges.py` (D32).
+
 ## [K2] - 2026-11-29
 
 Plataforma del nivel isolate.
