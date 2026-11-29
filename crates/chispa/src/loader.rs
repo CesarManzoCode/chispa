@@ -24,6 +24,7 @@ use deno_core::ModuleSource;
 use deno_core::ModuleSourceCode;
 use deno_core::ModuleSpecifier;
 use deno_core::ModuleType;
+use deno_core::RequestedModuleType;
 use deno_core::ResolutionKind;
 use deno_core::error::ModuleLoaderError;
 use deno_error::JsErrorBox;
@@ -91,14 +92,19 @@ impl ModuleLoader for FunctionLoader {
         &self,
         specifier: &ModuleSpecifier,
         _referrer: Option<&ModuleLoadReferrer>,
-        _options: ModuleLoadOptions,
+        options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
-        ModuleLoadResponse::Sync(self.load_sync(specifier))
+        let text = options.requested_module_type == RequestedModuleType::Text;
+        ModuleLoadResponse::Sync(self.load_sync(specifier, text))
     }
 }
 
 impl FunctionLoader {
-    fn load_sync(&self, specifier: &ModuleSpecifier) -> Result<ModuleSource, ModuleLoaderError> {
+    fn load_sync(
+        &self,
+        specifier: &ModuleSpecifier,
+        text: bool,
+    ) -> Result<ModuleSource, ModuleLoaderError> {
         let root = self.root()?;
         let path = Self::path_inside(&root, specifier).ok_or_else(|| denied(specifier.as_str()))?;
         // Symlinks must not lead out of the function directory either.
@@ -110,6 +116,7 @@ impl FunctionLoader {
 
         let media_type = MediaType::from_path(&path);
         let (module_type, code) = match media_type {
+            _ if text => (ModuleType::Text, code),
             MediaType::JavaScript | MediaType::Mjs => (ModuleType::JavaScript, code),
             MediaType::TypeScript | MediaType::Mts => (
                 ModuleType::JavaScript,

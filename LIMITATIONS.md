@@ -27,6 +27,7 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - Una invocación con WebSocket ocupa su isolate mientras el socket esté abierto y queda sujeta al reloj de pared de la función (150 s por defecto): un socket más largo se corta.
 - Las funciones programadas no recuperan los ticks perdidos y el intervalo nuevo de un despliegue se aplica tras la espera en curso; la cabecera `x-chispa-trigger` no se borra de las peticiones del cliente, así que una función no puede distinguir por ella una ejecución programada de una petición que la falsifique.
 - Los parámetros de las rutas propias llegan sin decodificar `%xx`.
+- La importación `with { type: "text" }` solo lee archivos UTF-8 del directorio de la función; no hay `type: "bytes"` y el despliegue solo transporta texto, así que una función no puede servir archivos binarios (imágenes, fuentes) desde su versión.
 - La exportación OTLP no reintenta: si el colector no responde, ese lote de spans y métricas se pierde (queda una línea en stderr). El cliente no tiene tiempo de espera, así que un colector colgado detiene los envíos siguientes y el vaciado al apagar.
 - Las invocaciones en curso al recibir SIGTERM o SIGINT no se exportan ni se registran: el proceso sale tras vaciar el lote pendiente.
 - Las alertas solo se escriben en `alerts.jsonl`; no hay notificación a ningún servicio. Una función con menos invocaciones que `min_invocations` en la ventana nunca dispara.
@@ -46,6 +47,13 @@ Fuente única de lo que el proyecto no demuestra. Ningún otro archivo repite es
 - Con `verify_jwt` no se comprueba `aud` ni `iss`, solo la firma HS256 y `exp` (sin margen). Las ejecuciones programadas no pasan por la verificación: las lanza el host, no un cliente.
 - Storage no guarda el `content-type` del objeto (las descargas salen como `application/octet-stream`), no tiene `x-upsert` (un `POST` reemplaza), ni metadatos, URLs firmadas o cuotas, y lee y escribe cada objeto entero en memoria. Realtime no exige clave al suscribirse, no guarda mensajes para suscriptores que lleguen después y no decodifica `%xx` en el tópico.
 - La inferencia de IA la hace un llama-server local con un modelo de 135M parámetros; la función solo la orquesta.
+
+## Ejemplos
+
+- `mcp-server` solo implementa `server/discover`, `tools/list` y `tools/call` con una herramienta; responde siempre `application/json` (nunca SSE), no tiene `subscriptions/listen`, recursos, prompts ni autenticación, y no comprueba la cabecera `Accept`.
+- El `ETag` de `static-site` es un hash FNV-1a de 32 bits: no es criptográfico y dos contenidos distintos con el mismo hash y la misma longitud darían un 304 equivocado.
+- `url-shortener` no limita peticiones ni comprueba a dónde apunta la URL guardada (sirve como redirección abierta), y los códigos de 8 hex salen de `crypto.randomUUID`, no se pueden elegir.
+- `ai-inference` necesita que el `host:port` de `AI_URL` esté en su `egress`: con llama-server en otro puerto hay que cambiar `function.json`.
 
 ## Pruebas
 

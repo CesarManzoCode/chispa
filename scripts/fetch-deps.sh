@@ -51,4 +51,14 @@ otelcol_contrib() {
 	rm -rf "$unpacked"
 }
 
+# SmolLM2-135M-Instruct Q8_0 (vault/RESEARCH.md section 7)
+# -> .cache/deps/SmolLM2-135M-Instruct-Q8_0.gguf
+smollm2() {
+	local revision=09816acd5d99df7be770d85ea30822623dab342c
+	local file=SmolLM2-135M-Instruct-Q8_0.gguf
+	fetch "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/${revision}/${file}" \
+		5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83 "$file"
+}
+
 otelcol_contrib
+smollm2

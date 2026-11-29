@@ -6,7 +6,8 @@ picks free ports, runs `chispa serve` with its data directory under
 offers a small HTTP client and a minimal WebSocket client, writes JSONL
 artifacts and stops the server on exit. It also runs the local
 OpenTelemetry collector, fetched with `scripts/fetch-deps.sh` if missing, a
-temporary Postgres on a Unix socket only, and `chispa services`.
+temporary Postgres on a Unix socket only, `chispa services` and the
+system `llama-server` with the SmolLM2 model.
 """
 
 import atexit
@@ -29,6 +30,8 @@ BINARY = ROOT / "target" / "release" / "chispa"
 FUNCTIONS = ROOT / "acceptance" / "functions"
 READY_PREFIX = "chispa listening"
 DEPS = ROOT / ".cache" / "deps"
+EXAMPLES = ROOT / "examples"
+MODEL = "SmolLM2-135M-Instruct-Q8_0.gguf"
 
 
 def ensure_binary():
@@ -635,3 +638,73 @@ class Collector:
                 except json.JSONDecodeError:
                     pass
         return rows
+
+
+class LlamaServer:
+    """The system `llama-server` serving SmolLM2-135M-Instruct Q8_0 (fetched
+    with `scripts/fetch-deps.sh` if missing) on 127.0.0.1 and a free port,
+    with `-c 512 -t 2`; ready once `/health` answers 200. `url` is its base
+    URL and `egress` its `host:port`. Raises RuntimeError if `llama-server`
+    is not on the PATH."""
+
+    def __init__(self, name, ready_timeout=120):
+        self.dir = artifacts_dir(name)
+        self.port = None
+        self.url = None
+        self.egress = None
+        self.ready_timeout = ready_timeout
+        self.process = None
+        self._log = None
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
+
+    def start(self):
+        binary = shutil.which("llama-server")
+        if binary is None:
+            raise RuntimeError("llama-server is not on the PATH")
+        model = ensure_dep(MODEL)
+        self.port = free_port()
+        self.egress = f"127.0.0.1:{self.port}"
+        self.url = f"http://{self.egress}"
+        self._log = open(self.dir / "llama-server.log", "wb")
+        self.process = subprocess.Popen(
+            [binary, "-m", model, "--host", "127.0.0.1", "--port", str(self.port),
+             "-c", "512", "-t", "2"],
+            cwd=self.dir,
+            stdout=self._log,
+            stderr=subprocess.STDOUT,
+        )
+        atexit.register(self.stop)
+        deadline = time.monotonic() + self.ready_timeout
+        while True:
+            if self.process.poll() is not None:
+                self.stop()
+                raise RuntimeError(
+                    f"llama-server exited; see {self.dir / 'llama-server.log'}"
+                )
+            try:
+                # 503 while the model loads, 200 once it is ready.
+                if http_request(f"{self.url}/health", timeout=2).status == 200:
+                    return self
+            except (OSError, http.client.HTTPException):
+                pass
+            if time.monotonic() > deadline:
+                self.stop()
+                raise RuntimeError("llama-server did not get ready")
+            time.sleep(0.2)
+
+    def stop(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        if self._log is not None:
+            self._log.close()
+            self._log = None
