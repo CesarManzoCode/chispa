@@ -7,6 +7,14 @@ Runtime de edge functions multi-tenant hecho desde cero, con dos niveles y un so
 
 Las funciones usan la API de Supabase Edge Functions (`Deno.serve`, `Deno.env.get`, `Deno.upgradeWebSocket`, `EdgeRuntime.waitUntil`). Es la evidencia ejecutable de una solicitud a la vacante de Supabase *Software Engineer - Functions (Compute)*: cada responsabilidad que se puede probar en una máquina local tiene un script que la comprueba.
 
+<p align="center"><img src=".github/media/chispa-arranque.webp" alt="Arranque en frío en ms: isolate sin pool ni snapshot, isolate con pool y snapshot, y microVM restaurada desde snapshot." width="70%"></p>
+
+<sub>Arranque en frío medido por K1 (<code>cold_start.py</code>) y K3 (<code>microvm_parity.py</code>) · Imagen del <a href="https://cesarmanzo-portafolio.vercel.app/projects/chispa">portafolio</a>.</sub>
+
+<p align="center"><img src=".github/media/chispa-flujo.webp" alt="El camino de una invocación: petición a /proyecto/función, router a worker, isolate de V8 o microVM Firecracker, y un span y una métrica por invocación." width="100%"></p>
+
+<sub>El camino de una invocación, como lo documenta este repositorio · Imagen del <a href="https://cesarmanzo-portafolio.vercel.app/projects/chispa">portafolio</a>.</sub>
+
 ## Estado
 
 | Fase | Contenido | Estado |
